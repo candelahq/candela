@@ -440,7 +440,7 @@ proxy:
 
   # Selective provider activation — only listed providers are registered.
   # If omitted or empty, all providers are enabled.
-  # Valid values: openai, google, anthropic, anthropic-vertex, anthropic-direct, anthropic-bedrock, gemini-oai
+  # Valid values: openai, google, anthropic, anthropic-vertex, anthropic-direct, anthropic-bedrock, gemini-oai, gemini-vertex
   providers:
     - openai
     - google
@@ -449,6 +449,7 @@ proxy:
     - anthropic-direct
     # - anthropic-bedrock  # Uncomment to enable AWS Bedrock
     - gemini-oai
+    - gemini-vertex
 
   # Observability Span Content Sanitization (#590)
   # Max characters stored for prompt, completion, and reasoning content in spans.
@@ -568,6 +569,7 @@ Candela supports [Google Antigravity Enterprise Gateway](https://docs.cloud.goog
 
 ### Endpoint & Capabilities
 - **Endpoint**: `http://127.0.0.1:8181/proxy/gemini-vertex` (`wireProtocol: "genai"`)
+- **Provider registration**: If `proxy.providers` is explicitly configured on `candela-server`, include `gemini-vertex` so the `/proxy/gemini-vertex` route is registered.
 - **Why `genai`**: Works across all Antigravity surfaces — the Antigravity desktop app, `agy` CLI, VS Code, JetBrains, and Zed (ACP requires `genai`).
 - **Built-in support (`gemini-vertex` / `google`)**:
   - Action-aware Vertex AI path rewriting across `v1beta` and `v1beta1` (`:streamGenerateContent`, `:generateContent`, `:countTokens`).
@@ -576,6 +578,17 @@ Candela supports [Google Antigravity Enterprise Gateway](https://docs.cloud.goog
   - Returns local `200 OK ({})` for Antigravity telemetry endpoints (`/v1beta:*`, `/v1beta1:*`).
   - Allows up to `60m` for streaming requests (`5m` for non-streaming) and forwards `User-Agent`, `X-Goog-Api-Client`, and `X-Cost-Center`.
   - If hosting `candela-server` on Cloud Run, set service request `timeout = "3600s"` (Serverless NEG GLB backends defer to Cloud Run's timeout).
+
+### Prerequisites (Team Mode)
+
+The `/proxy/gemini-vertex` route requires `candela` running in **team mode** (`remote`, `audience`, and `iap_service_account` configured in `~/.config/candela/config.yaml`, or pointing directly at a `candela-server` instance configured with Vertex AI):
+
+```bash
+candela auth login --provider gcp
+candela start
+```
+
+> **Note:** Both the `agy` CLI quickstart and managed `admin_settings.json` setup below require this local proxy (in team mode) to be running first.
 
 ### Quickstart (`agy` CLI)
 

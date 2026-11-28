@@ -440,7 +440,7 @@ proxy:
 
   # Selective provider activation — only listed providers are registered.
   # If omitted or empty, all providers are enabled.
-  # Valid values: openai, google, anthropic, anthropic-vertex, anthropic-direct, anthropic-bedrock, gemini-oai
+  # Valid values: openai, google, anthropic, anthropic-vertex, anthropic-direct, anthropic-bedrock, gemini-oai, gemini-vertex
   providers:
     - openai
     - google
@@ -449,6 +449,7 @@ proxy:
     - anthropic-direct
     # - anthropic-bedrock  # Uncomment to enable AWS Bedrock
     - gemini-oai
+    - gemini-vertex
 
   # Observability Span Content Sanitization (#590)
   # Max characters stored for prompt, completion, and reasoning content in spans.
@@ -559,6 +560,60 @@ for maximum cache reuse across turns.
 - `caching_mode: "auto"` is the default (caching ON) — no config change needed
 - The old `disable_prompt_caching: true` is equivalent to `caching_mode: "off"`
 - Boolean values (`true`/`false`) are accepted: `true` → `auto`, `false` → `off`
+
+---
+
+## 🚀 Google Antigravity (Enterprise Gateway)
+
+Candela supports [Google Antigravity Enterprise Gateway](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway) using the native **`genai`** wire protocol (`Candela v0.12.2+`), preserving per-developer budgets, IAP identity, and span attribution.
+
+### Endpoint & Capabilities
+- **Endpoint**: `http://127.0.0.1:8181/proxy/gemini-vertex` (`wireProtocol: "genai"`)
+- **Provider registration**: If `proxy.providers` is explicitly configured on `candela-server`, include `gemini-vertex` so the `/proxy/gemini-vertex` route is registered.
+- **Why `genai`**: Works across all Antigravity surfaces — the Antigravity desktop app, `agy` CLI, VS Code, JetBrains, and Zed (ACP requires `genai`).
+- **Built-in support (`gemini-vertex` / `google`)**:
+  - Action-aware Vertex AI path rewriting across `v1beta` and `v1beta1` (`:streamGenerateContent`, `:generateContent`, `:countTokens`).
+  - Preserves `?alt=sse` while stripping placeholder `?key=` query parameters on managed-auth routes.
+  - Extracts token usage, cached token counts (`cachedContentTokenCount`), model versions, and `thought_signature` values from Google SSE streams (`data: {...}` and `data:{...}`).
+  - Returns local `200 OK ({})` for Antigravity telemetry endpoints (`/v1beta:*`, `/v1beta1:*`).
+  - Allows up to `60m` for streaming requests (`5m` for non-streaming) and forwards `User-Agent`, `X-Goog-Api-Client`, and `X-Cost-Center`.
+  - If hosting `candela-server` on Cloud Run, set service request `timeout = "3600s"` (Serverless NEG GLB backends defer to Cloud Run's timeout).
+
+### Prerequisites (Team Mode)
+
+The `/proxy/gemini-vertex` route requires `candela` running in **team mode** (`remote`, `audience`, and `iap_service_account` configured in `~/.config/candela/config.yaml`, or pointing directly at a `candela-server` instance configured with Vertex AI):
+
+```bash
+candela auth login --provider gcp
+candela start
+```
+
+> **Note:** Both the `agy` CLI quickstart and managed `admin_settings.json` setup below require this local proxy (in team mode) to be running first.
+
+### Quickstart (`agy` CLI)
+
+```bash
+export AGY_LLM_GATEWAY_URL="http://127.0.0.1:8181/proxy/gemini-vertex"
+export AGY_LLM_GATEWAY_API_KEY="candela-local"   # placeholder when using candela-local IAP
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+
+agy --print-timeout=60s -p="Reply with the exact word: PONG"
+```
+
+### Managed Config (`admin_settings.json`)
+
+Deploy via MDM or place at `/Library/Application Support/Antigravity/admin_settings.json` (macOS), `/etc/antigravity/admin_settings.json` (Linux), or `%ProgramData%\Antigravity\admin_settings.json` (Windows):
+
+```json
+{
+  "gateway": {
+    "enabled": true,
+    "url": "http://127.0.0.1:8181/proxy/gemini-vertex",
+    "apiKey": "candela-local",
+    "wireProtocol": "genai"
+  }
+}
+```
 
 ---
 

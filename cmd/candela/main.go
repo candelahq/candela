@@ -83,13 +83,21 @@ type Config struct {
 	RuntimeManage  runtime.ManagerConfig `yaml:"runtime_manage"`  // Auto-start, auto-pull, models
 
 	// Direct cloud providers (solo mode — call Gemini/Claude without a server).
-	Providers        []LocalProvider          `yaml:"providers"`
-	VertexAI         VertexAIConfig           `yaml:"vertex_ai"`
-	AWS              AWSConfig                `yaml:"aws"`
-	MaxRequestCost   float64                  `yaml:"max_request_cost_usd"` // Per-request cost cap (0 = disabled)
-	DailyLimits      []proxy.SpendLimitConfig `yaml:"daily_limits"`         // Per-model daily spend limits
-	DefaultMaxTokens int                      `yaml:"default_max_tokens"`   // Injected when client omits max_tokens (default: 8192)
-	MaxContentLen    int                      `yaml:"max_content_len"`      // Max span content length in characters (#590)
+	Providers           []LocalProvider          `yaml:"providers"`
+	VertexAI            VertexAIConfig           `yaml:"vertex_ai"`
+	AWS                 AWSConfig                `yaml:"aws"`
+	MaxRequestCost      float64                  `yaml:"max_request_cost_usd"`   // Per-request cost cap (0 = disabled)
+	DailyLimits         []proxy.SpendLimitConfig `yaml:"daily_limits"`           // Per-model daily spend limits
+	DefaultMaxTokens    int                      `yaml:"default_max_tokens"`     // Injected when client omits max_tokens (default: 8192)
+	MaxContentLen       int                      `yaml:"max_content_len"`        // Max span content length in characters (#590)
+	MaxRequestBodyBytes int64                    `yaml:"max_request_body_bytes"` // Max incoming request body size in bytes (default: 32 MiB)
+}
+
+func (c Config) maxRequestBodyBytes() int64 {
+	if c.MaxRequestBodyBytes > 0 {
+		return c.MaxRequestBodyBytes
+	}
+	return proxy.DefaultMaxRequestBodyBytes
 }
 
 // LocalProvider configures a direct cloud provider for solo mode.
@@ -137,11 +145,13 @@ func configWarnings(cfg Config) []string {
 	return warnings
 }
 
-// thoughtCaptureWriter captures response body while forwarding to client for thought_signature extraction.
+// thoughtCaptureWriter captures response body (bounded by maxBytes when > 0)
+// while forwarding to client for thought_signature extraction.
 type thoughtCaptureWriter struct {
 	http.ResponseWriter
 	buf        *bytes.Buffer
 	statusCode int
+	maxBytes   int
 }
 
 func (c *thoughtCaptureWriter) WriteHeader(code int) {
@@ -151,7 +161,15 @@ func (c *thoughtCaptureWriter) WriteHeader(code int) {
 
 func (c *thoughtCaptureWriter) Write(b []byte) (int, error) {
 	if c.buf != nil {
-		c.buf.Write(b)
+		if c.maxBytes <= 0 {
+			c.buf.Write(b)
+		} else if rem := c.maxBytes - c.buf.Len(); rem > 0 {
+			if len(b) > rem {
+				c.buf.Write(b[:rem])
+			} else {
+				c.buf.Write(b)
+			}
+		}
 	}
 	return c.ResponseWriter.Write(b)
 }
@@ -1091,8 +1109,8 @@ func runForeground() {
 				next.ServeHTTP(w, r)
 				return
 			}
-			// Read request body (capped)
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+			// Read request body (capped at cfg.maxRequestBodyBytes())
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, cfg.maxRequestBodyBytes()))
 			if err != nil {
 				slog.Warn("thought_middleware: failed to read request", "error", err)
 				var maxErr *http.MaxBytesError
@@ -1120,8 +1138,8 @@ func runForeground() {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			}
 			r.ContentLength = int64(len(body))
-			// Capture response while forwarding
-			capWriter := &thoughtCaptureWriter{ResponseWriter: w, buf: &bytes.Buffer{}}
+			// Capture response while forwarding (bounded at 10 MiB to keep memory safe on 60m streams)
+			capWriter := &thoughtCaptureWriter{ResponseWriter: w, buf: &bytes.Buffer{}, maxBytes: 10 << 20}
 			next.ServeHTTP(capWriter, r)
 			// Extract and store signatures from response
 			if capWriter.statusCode == 0 || capWriter.statusCode == 200 {
@@ -1192,7 +1210,7 @@ func runForeground() {
 	// In solo mode with traces enabled, wrap local proxy with span capture.
 	var localHandler http.Handler
 	if runtimeLocalProxy != nil {
-		localHandler = newSpanCapture(runtimeLocalProxy, spanProc, sessionResolver)
+		localHandler = newSpanCaptureWithLimit(runtimeLocalProxy, spanProc, sessionResolver, cfg.maxRequestBodyBytes())
 	}
 
 	// Build direct cloud proxy if providers are configured (solo + cloud mode).
@@ -1208,6 +1226,7 @@ func runForeground() {
 	configAPI.configWarnings = configWarnings(*cfg)
 
 	lmH := newLMHandler(mgr, remoteProxy, runtimeLocalProxy, localHandler, cloudProxy, cloudModels, cloudCalc, soloMode, cfg.DefaultMaxTokens)
+	lmH.maxRequestBodyBytes = cfg.maxRequestBodyBytes()
 	lmAddr := fmt.Sprintf("127.0.0.1:%d", lmPort)
 
 	// ── Graceful shutdown ──
@@ -1612,11 +1631,12 @@ func buildCloudProxy(cfg Config, submitter *processor.SpanProcessor) (*proxy.Pro
 
 	calc := costcalc.New()
 	cloudProxy, err := proxy.New(proxy.Config{
-		Providers:      providers,
-		ProjectID:      "local",
-		MaxRequestCost: cfg.MaxRequestCost,
-		DailyLimits:    cfg.DailyLimits,
-		MaxContentLen:  cfg.MaxContentLen,
+		Providers:           providers,
+		ProjectID:           "local",
+		MaxRequestCost:      cfg.MaxRequestCost,
+		DailyLimits:         cfg.DailyLimits,
+		MaxContentLen:       cfg.MaxContentLen,
+		MaxRequestBodyBytes: cfg.maxRequestBodyBytes(),
 	}, submitter, calc)
 	if err != nil {
 		slog.Error("invalid proxy configuration", "error", err)

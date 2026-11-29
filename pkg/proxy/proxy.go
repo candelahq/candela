@@ -98,6 +98,10 @@ const maxStreamDuration = 60 * time.Minute
 // after sending headers cannot hold connections or budget reservations for an hour.
 const maxNonStreamDuration = 5 * time.Minute
 
+// DefaultMaxRequestBodyBytes is the default maximum request body size accepted
+// by the proxy (32 MiB — aligns with Cloud Run's HTTP/1.1 request size limit).
+const DefaultMaxRequestBodyBytes int64 = 32 << 20
+
 func upstreamRequestTimeout(isStreaming bool) time.Duration {
 	if isStreaming {
 		return maxStreamDuration
@@ -337,6 +341,12 @@ type Proxy struct {
 
 	// #590: Max span content length in characters (0 = unlimited).
 	maxContentLen int
+
+	// Maximum incoming request body size in bytes (default: DefaultMaxRequestBodyBytes).
+	maxRequestBodyBytes int64
+
+	// Additional canonicalized request headers forwarded upstream.
+	passthroughHeaders []string
 }
 
 // Config holds proxy configuration.
@@ -359,6 +369,13 @@ type Config struct {
 
 	// #590: Max span content length in characters (default: 1000, -1 = unlimited).
 	MaxContentLen int `yaml:"max_content_len"`
+
+	// MaxRequestBodyBytes caps incoming request body size (default: DefaultMaxRequestBodyBytes / 32 MiB).
+	MaxRequestBodyBytes int64 `yaml:"max_request_body_bytes"`
+
+	// PassthroughHeaders lists additional HTTP header names to forward upstream
+	// (e.g. X-Corporate-BU). Security-sensitive and hop-by-hop headers are blocked.
+	PassthroughHeaders []string `yaml:"passthrough_headers"`
 }
 
 // DefaultProviders returns the standard LLM provider configurations.
@@ -472,22 +489,30 @@ func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator) (*Proxy
 		maxContentLen = 0 // 0 = unlimited
 	}
 
+	maxRequestBodyBytes := cfg.MaxRequestBodyBytes
+	if maxRequestBodyBytes <= 0 {
+		maxRequestBodyBytes = DefaultMaxRequestBodyBytes
+	}
+	passthroughHeaders := sanitizePassthroughHeaders(cfg.PassthroughHeaders)
+
 	p := &Proxy{
-		providers:        providers,
-		submitter:        submitter,
-		calc:             calc,
-		projectID:        cfg.ProjectID,
-		config:           cfg,
-		breakers:         breakers,
-		retryConfig:      cfg.Retry,
-		spanSem:          make(chan struct{}, 200), // CRIT-16: cap concurrent span goroutines
-		asyncSem:         make(chan struct{}, 50),  // #333: cap best-effort async goroutines
-		saRL:             newSARateLimiter(0),      // default 120 RPM per SA
-		pendingSpend:     newPendingSpendTracker(),
-		taskPendingSpend: newPendingSpendTracker(),
-		thoughtSigs:      NewThoughtSignatureStore(15 * time.Minute),
-		client:           newUpstreamHTTPClient(cfg),
-		maxContentLen:    maxContentLen,
+		providers:           providers,
+		submitter:           submitter,
+		calc:                calc,
+		projectID:           cfg.ProjectID,
+		config:              cfg,
+		breakers:            breakers,
+		retryConfig:         cfg.Retry,
+		spanSem:             make(chan struct{}, 200), // CRIT-16: cap concurrent span goroutines
+		asyncSem:            make(chan struct{}, 50),  // #333: cap best-effort async goroutines
+		saRL:                newSARateLimiter(0),      // default 120 RPM per SA
+		pendingSpend:        newPendingSpendTracker(),
+		taskPendingSpend:    newPendingSpendTracker(),
+		thoughtSigs:         NewThoughtSignatureStore(15 * time.Minute),
+		client:              newUpstreamHTTPClient(cfg),
+		maxContentLen:       maxContentLen,
+		maxRequestBodyBytes: maxRequestBodyBytes,
+		passthroughHeaders:  passthroughHeaders,
 	}
 
 	// Initialize fallback resolver if configured.
@@ -703,7 +728,7 @@ func (p *Proxy) RegisterCompatRoutes(mux *http.ServeMux, models []CompatModel) {
 
 	// POST /v1/chat/completions — route to provider based on model name in body.
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.maxRequestBodyBytes))
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
@@ -1082,8 +1107,8 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read the request body (capped at 10MB — returns 413 if exceeded).
-	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+	// Read the request body (capped at p.maxRequestBodyBytes — returns 413 if exceeded).
+	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.maxRequestBodyBytes))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -1672,7 +1697,7 @@ skipBudget:
 			}
 
 			// Forward headers.
-			forwardHeaders(r, upstreamReq, activeProvName, attemptProvider.TokenSource != nil || attemptProvider.RequestSigner != nil || attemptProvider.APIKey != "")
+			forwardHeaders(r, upstreamReq, activeProvName, attemptProvider.TokenSource != nil || attemptProvider.RequestSigner != nil || attemptProvider.APIKey != "", p.passthroughHeaders...)
 
 			// Pre-generate span ID for traceparent.
 			proxySpanID = GenerateSpanID()
@@ -2762,13 +2787,105 @@ func isAllowedResponseHeader(name string) bool {
 	return allowedResponseHeaders[http.CanonicalHeaderKey(name)]
 }
 
+// MaxRequestBodyBytes returns the configured incoming request body cap in bytes.
+func (p *Proxy) MaxRequestBodyBytes() int64 {
+	return p.maxRequestBodyBytes
+}
+
 // --- Header forwarding ---
 
-func forwardHeaders(src *http.Request, dst *http.Request, provider string, managedAuth bool) {
+var blockedPassthroughHeaders = map[string]bool{
+	"Authorization":       true,
+	"Proxy-Authorization": true,
+	"Cookie":              true,
+	"Set-Cookie":          true,
+	"X-Api-Key":           true,
+	"X-Goog-Api-Key":      true,
+	"Host":                true,
+	"Connection":          true,
+	"Proxy-Connection":    true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+	"Content-Length":      true,
+	"Traceparent":         true,
+}
+
+func isBlockedPassthroughHeader(name string) bool {
+	canon := http.CanonicalHeaderKey(strings.TrimSpace(name))
+	if canon == "" {
+		return true
+	}
+	if blockedPassthroughHeaders[canon] {
+		return true
+	}
+	return strings.HasPrefix(canon, "X-Candela-") || strings.HasPrefix(canon, "X-Goog-Iap-")
+}
+
+func connectionNominatedHeaders(h http.Header) map[string]bool {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return nil
+	}
+	var nominated map[string]bool
+	for _, raw := range vals {
+		for _, tok := range strings.Split(raw, ",") {
+			canon := http.CanonicalHeaderKey(strings.TrimSpace(tok))
+			if canon == "" {
+				continue
+			}
+			if nominated == nil {
+				nominated = make(map[string]bool)
+			}
+			nominated[canon] = true
+		}
+	}
+	return nominated
+}
+
+func copyHeaderValues(src, dst http.Header, canon string) {
+	vals := src.Values(canon)
+	if len(vals) == 0 {
+		return
+	}
+	cp := make([]string, len(vals))
+	copy(cp, vals)
+	dst[canon] = cp
+}
+
+func sanitizePassthroughHeaders(headers []string) []string {
+	if len(headers) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(headers))
+	out := make([]string, 0, len(headers))
+	for _, raw := range headers {
+		canon := http.CanonicalHeaderKey(strings.TrimSpace(raw))
+		if canon == "" {
+			continue
+		}
+		if isBlockedPassthroughHeader(canon) {
+			slog.Warn("proxy: ignoring blocked passthrough header", "header", canon)
+			continue
+		}
+		if !seen[canon] {
+			seen[canon] = true
+			out = append(out, canon)
+		}
+	}
+	return out
+}
+
+func forwardHeaders(src *http.Request, dst *http.Request, provider string, managedAuth bool, extraHeaders ...string) {
+	hopByHop := connectionNominatedHeaders(src.Header)
+
 	// Only forward client Authorization for passthrough providers.
 	// For providers where the proxy manages auth (TokenSource/RequestSigner),
 	// skip forwarding to prevent client auth leaking if token fetch fails.
-	if !managedAuth {
+	if !managedAuth && !hopByHop["Authorization"] {
 		if auth := src.Header.Get("Authorization"); auth != "" {
 			dst.Header.Set("Authorization", auth)
 		}
@@ -2776,6 +2893,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 
 	// Always forward these.
 	for _, h := range []string{"Content-Type", "Accept"} {
+		if hopByHop[h] {
+			continue
+		}
 		if v := src.Header.Get(h); v != "" {
 			dst.Header.Set(h, v)
 		}
@@ -2786,8 +2906,10 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 	// directly — instead, buildSpan constructs an updated traceparent
 	// with the sidecar's span ID as the new parent. This is handled
 	// after span ID generation. See setOutgoingTraceparent.
-	if v := src.Header.Get("Tracestate"); v != "" {
-		dst.Header.Set("Tracestate", v)
+	if !hopByHop["Tracestate"] {
+		if v := src.Header.Get("Tracestate"); v != "" {
+			dst.Header.Set("Tracestate", v)
+		}
 	}
 
 	// Provider-specific headers.
@@ -2798,6 +2920,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Anthropic via Vertex AI uses Authorization: Bearer (ADC token).
 		// Direct API uses X-Api-Key. Forward both for flexibility.
 		for _, h := range []string{"X-Api-Key", "Anthropic-Version", "Anthropic-Beta"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
@@ -2806,6 +2931,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Native Anthropic Messages API — forward all required headers.
 		// Claude Code requires anthropic-beta and anthropic-version to be forwarded.
 		for _, h := range []string{"X-Api-Key", "Anthropic-Version", "Anthropic-Beta"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
@@ -2822,10 +2950,21 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Gemini Enterprise Gateway (User-Agent, X-Goog-Api-Client) and
 		// enterprise cost attribution headers (X-Cost-Center).
 		for _, h := range []string{"User-Agent", "X-Goog-Api-Client", "X-Cost-Center"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
 		}
+	}
+
+	for _, h := range extraHeaders {
+		canon := http.CanonicalHeaderKey(strings.TrimSpace(h))
+		if isBlockedPassthroughHeader(canon) || hopByHop[canon] {
+			continue
+		}
+		copyHeaderValues(src.Header, dst.Header, canon)
 	}
 }
 

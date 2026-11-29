@@ -1210,7 +1210,7 @@ func runForeground() {
 	// In solo mode with traces enabled, wrap local proxy with span capture.
 	var localHandler http.Handler
 	if runtimeLocalProxy != nil {
-		localHandler = newSpanCapture(runtimeLocalProxy, spanProc, sessionResolver)
+		localHandler = newSpanCaptureWithLimit(runtimeLocalProxy, spanProc, sessionResolver, cfg.maxRequestBodyBytes())
 	}
 
 	// Build direct cloud proxy if providers are configured (solo + cloud mode).
@@ -1226,6 +1226,7 @@ func runForeground() {
 	configAPI.configWarnings = configWarnings(*cfg)
 
 	lmH := newLMHandler(mgr, remoteProxy, runtimeLocalProxy, localHandler, cloudProxy, cloudModels, cloudCalc, soloMode, cfg.DefaultMaxTokens)
+	lmH.maxRequestBodyBytes = cfg.maxRequestBodyBytes()
 	lmAddr := fmt.Sprintf("127.0.0.1:%d", lmPort)
 
 	// ── Graceful shutdown ──
@@ -1630,11 +1631,12 @@ func buildCloudProxy(cfg Config, submitter *processor.SpanProcessor) (*proxy.Pro
 
 	calc := costcalc.New()
 	cloudProxy, err := proxy.New(proxy.Config{
-		Providers:      providers,
-		ProjectID:      "local",
-		MaxRequestCost: cfg.MaxRequestCost,
-		DailyLimits:    cfg.DailyLimits,
-		MaxContentLen:  cfg.MaxContentLen,
+		Providers:           providers,
+		ProjectID:           "local",
+		MaxRequestCost:      cfg.MaxRequestCost,
+		DailyLimits:         cfg.DailyLimits,
+		MaxContentLen:       cfg.MaxContentLen,
+		MaxRequestBodyBytes: cfg.maxRequestBodyBytes(),
 	}, submitter, calc)
 	if err != nil {
 		slog.Error("invalid proxy configuration", "error", err)

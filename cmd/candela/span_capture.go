@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,21 +17,44 @@ import (
 	"github.com/candelahq/candela/pkg/storage"
 )
 
+type ctxKeyBodyExpansion struct{}
+
+const maxInternalBodyExpansion int64 = 4096
+
 // spanCapture wraps an HTTP handler (typically the local proxy) and captures
 // request/response data to emit observability spans via the span processor.
 // Handles both streaming (SSE) and non-streaming OpenAI-format responses.
 type spanCapture struct {
-	next     http.Handler
-	proc     *processor.SpanProcessor
-	resolver session.SessionResolver
+	next                http.Handler
+	proc                *processor.SpanProcessor
+	resolver            session.SessionResolver
+	maxRequestBodyBytes int64
 }
 
 // newSpanCapture creates a span-capturing middleware.
 func newSpanCapture(next http.Handler, proc *processor.SpanProcessor, resolver session.SessionResolver) http.Handler {
+	return newSpanCaptureWithLimit(next, proc, resolver, 0)
+}
+
+// newSpanCaptureWithLimit creates a span-capturing middleware with an explicit
+// incoming request body cap in bytes (values <= 0 fall back to proxy.DefaultMaxRequestBodyBytes).
+func newSpanCaptureWithLimit(next http.Handler, proc *processor.SpanProcessor, resolver session.SessionResolver, maxBodyBytes int64) http.Handler {
 	if proc == nil {
 		return next // no processor → passthrough
 	}
-	return &spanCapture{next: next, proc: proc, resolver: resolver}
+	return &spanCapture{
+		next:                next,
+		proc:                proc,
+		resolver:            resolver,
+		maxRequestBodyBytes: maxBodyBytes,
+	}
+}
+
+func (s *spanCapture) effectiveMaxRequestBodyBytes() int64 {
+	if s.maxRequestBodyBytes > 0 {
+		return s.maxRequestBodyBytes
+	}
+	return proxy.DefaultMaxRequestBodyBytes
 }
 
 func (s *spanCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,10 +66,20 @@ func (s *spanCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 
-	// Read and replay request body (capped at 32 MiB).
-	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, proxy.DefaultMaxRequestBodyBytes))
+	limit := s.effectiveMaxRequestBodyBytes()
+	if extra, ok := r.Context().Value(ctxKeyBodyExpansion{}).(int64); ok && extra > 0 {
+		limit += min(extra, maxInternalBodyExpansion)
+	}
+
+	// Read and replay request body (bounded by effective limit + bounded internal expansion).
+	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
-		s.next.ServeHTTP(w, r)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			proxy.ProxyErrorResponse(w, http.StatusRequestEntityTooLarge, "request body too large", "invalid_request_error")
+		} else {
+			proxy.ProxyErrorResponse(w, http.StatusBadRequest, "failed to read request body", "invalid_request_error")
+		}
 		return
 	}
 	_ = r.Body.Close()

@@ -26,6 +26,17 @@ proxy:
   # Default: 1000 characters. Set to -1 for unlimited length (scrubbing still applies).
   max_content_len: 1000
 
+  # Maximum incoming request body size in bytes before returning HTTP 413.
+  # Default: 33554432 (32 MiB). Env override: CANDELA_MAX_REQUEST_BODY_BYTES.
+  # max_request_body_bytes: 33554432
+
+  # Additional request headers to forward upstream across all providers.
+  # Security-sensitive and hop-by-hop headers are always blocked.
+  # Env override (comma-separated): CANDELA_PASSTHROUGH_HEADERS.
+  # passthrough_headers:
+  #   - X-Team-Id
+  #   - X-Cost-Center
+
   # Vertex AI configuration (required for Anthropic proxy).
   # Set your GCP project and region. Auth is automatic via ADC
   # (run: candela auth login).

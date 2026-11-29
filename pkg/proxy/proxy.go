@@ -2803,6 +2803,7 @@ var blockedPassthroughHeaders = map[string]bool{
 	"X-Goog-Api-Key":      true,
 	"Host":                true,
 	"Connection":          true,
+	"Proxy-Connection":    true,
 	"Keep-Alive":          true,
 	"Proxy-Authenticate":  true,
 	"Te":                  true,
@@ -2822,6 +2823,37 @@ func isBlockedPassthroughHeader(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(canon, "X-Candela-") || strings.HasPrefix(canon, "X-Goog-Iap-")
+}
+
+func connectionNominatedHeaders(h http.Header) map[string]bool {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return nil
+	}
+	var nominated map[string]bool
+	for _, raw := range vals {
+		for _, tok := range strings.Split(raw, ",") {
+			canon := http.CanonicalHeaderKey(strings.TrimSpace(tok))
+			if canon == "" {
+				continue
+			}
+			if nominated == nil {
+				nominated = make(map[string]bool)
+			}
+			nominated[canon] = true
+		}
+	}
+	return nominated
+}
+
+func copyHeaderValues(src, dst http.Header, canon string) {
+	vals := src.Values(canon)
+	if len(vals) == 0 {
+		return
+	}
+	cp := make([]string, len(vals))
+	copy(cp, vals)
+	dst[canon] = cp
 }
 
 func sanitizePassthroughHeaders(headers []string) []string {
@@ -2848,10 +2880,12 @@ func sanitizePassthroughHeaders(headers []string) []string {
 }
 
 func forwardHeaders(src *http.Request, dst *http.Request, provider string, managedAuth bool, extraHeaders ...string) {
+	hopByHop := connectionNominatedHeaders(src.Header)
+
 	// Only forward client Authorization for passthrough providers.
 	// For providers where the proxy manages auth (TokenSource/RequestSigner),
 	// skip forwarding to prevent client auth leaking if token fetch fails.
-	if !managedAuth {
+	if !managedAuth && !hopByHop["Authorization"] {
 		if auth := src.Header.Get("Authorization"); auth != "" {
 			dst.Header.Set("Authorization", auth)
 		}
@@ -2859,6 +2893,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 
 	// Always forward these.
 	for _, h := range []string{"Content-Type", "Accept"} {
+		if hopByHop[h] {
+			continue
+		}
 		if v := src.Header.Get(h); v != "" {
 			dst.Header.Set(h, v)
 		}
@@ -2869,8 +2906,10 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 	// directly — instead, buildSpan constructs an updated traceparent
 	// with the sidecar's span ID as the new parent. This is handled
 	// after span ID generation. See setOutgoingTraceparent.
-	if v := src.Header.Get("Tracestate"); v != "" {
-		dst.Header.Set("Tracestate", v)
+	if !hopByHop["Tracestate"] {
+		if v := src.Header.Get("Tracestate"); v != "" {
+			dst.Header.Set("Tracestate", v)
+		}
 	}
 
 	// Provider-specific headers.
@@ -2881,6 +2920,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Anthropic via Vertex AI uses Authorization: Bearer (ADC token).
 		// Direct API uses X-Api-Key. Forward both for flexibility.
 		for _, h := range []string{"X-Api-Key", "Anthropic-Version", "Anthropic-Beta"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
@@ -2889,6 +2931,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Native Anthropic Messages API — forward all required headers.
 		// Claude Code requires anthropic-beta and anthropic-version to be forwarded.
 		for _, h := range []string{"X-Api-Key", "Anthropic-Version", "Anthropic-Beta"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
@@ -2905,6 +2950,9 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 		// Gemini Enterprise Gateway (User-Agent, X-Goog-Api-Client) and
 		// enterprise cost attribution headers (X-Cost-Center).
 		for _, h := range []string{"User-Agent", "X-Goog-Api-Client", "X-Cost-Center"} {
+			if hopByHop[h] {
+				continue
+			}
 			if v := src.Header.Get(h); v != "" {
 				dst.Header.Set(h, v)
 			}
@@ -2912,12 +2960,11 @@ func forwardHeaders(src *http.Request, dst *http.Request, provider string, manag
 	}
 
 	for _, h := range extraHeaders {
-		if isBlockedPassthroughHeader(h) {
+		canon := http.CanonicalHeaderKey(strings.TrimSpace(h))
+		if isBlockedPassthroughHeader(canon) || hopByHop[canon] {
 			continue
 		}
-		if v := src.Header.Get(h); v != "" {
-			dst.Header.Set(h, v)
-		}
+		copyHeaderValues(src.Header, dst.Header, canon)
 	}
 }
 

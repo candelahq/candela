@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -11,6 +14,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/candelahq/candela/pkg/costcalc"
+	"github.com/candelahq/candela/pkg/processor"
+	"github.com/candelahq/candela/pkg/proxy"
+	"github.com/candelahq/candela/pkg/runtime"
+	"github.com/candelahq/candela/pkg/storage"
+	sqlitestore "github.com/candelahq/candela/pkg/storage/sqlite"
 )
 
 func TestLoadConfig_ValidFile(t *testing.T) {
@@ -534,5 +544,161 @@ func TestConfig_MaxRequestBodyBytes(t *testing.T) {
 	custom := Config{MaxRequestBodyBytes: 4096}
 	if got := custom.maxRequestBodyBytes(); got != 4096 {
 		t.Errorf("custom maxRequestBodyBytes() = %d, want 4096", got)
+	}
+}
+
+func TestLMHandler_MaxRequestBodyBytes(t *testing.T) {
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}`)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	h := newLMHandler(nil, proxyTo(remoteSrv.URL), nil, nil, nil, nil, nil, false, 0)
+	h.maxRequestBodyBytes = 256
+	defer h.Close()
+
+	smallPayload := `{"model":"gpt-4o","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`
+	reqSmall := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(smallPayload))
+	reqSmall.Header.Set("Content-Type", "application/json")
+	recSmall := httptest.NewRecorder()
+	h.ServeHTTP(recSmall, reqSmall)
+	if recSmall.Code != http.StatusOK {
+		t.Fatalf("small request status = %d, want 200; body = %s", recSmall.Code, recSmall.Body.String())
+	}
+
+	largePayload := fmt.Sprintf(`{"model":"gpt-4o","max_tokens":10,"messages":[{"role":"user","content":%q}]}`, strings.Repeat("x", 300))
+	reqLarge := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(largePayload))
+	reqLarge.Header.Set("Content-Type", "application/json")
+	recLarge := httptest.NewRecorder()
+	h.ServeHTTP(recLarge, reqLarge)
+	if recLarge.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("large request status = %d, want 413; body = %s", recLarge.Code, recLarge.Body.String())
+	}
+}
+
+func TestLMHandler_LocalSpanCapture_AllowsMaxTokensExpansion(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"chatcmpl-local","model":"llama3.2:3b","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`)
+	}))
+	defer upstream.Close()
+
+	store, err := sqlitestore.New(sqlitestore.Config{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	calc := costcalc.New()
+	proc := processor.New([]storage.SpanWriter{store}, calc, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go proc.Run(ctx)
+	defer proc.Stop()
+
+	const limit int64 = 128
+	mock := &lmMockRuntime{models: []runtime.Model{{ID: "llama3.2:3b"}}}
+	mgr := runtime.NewManager(mock, runtime.ManagerConfig{HealthCheck: 10 * 1e9})
+	_ = mgr.Start(context.Background())
+	defer func() { _ = mgr.Stop(context.Background()) }()
+
+	localProxy := proxyTo(upstream.URL)
+	localHandler := newSpanCaptureWithLimit(localProxy, proc, nil, limit)
+	h := newLMHandler(mgr, nil, localProxy, localHandler, nil, nil, nil, true, 8192)
+	h.maxRequestBodyBytes = limit
+	h.localModels.Store(map[string]bool{"llama3.2:3b": true})
+	defer h.Close()
+
+	// Construct a request of exact limit bytes without max_tokens so serveChat expands it past 128 bytes.
+	prefix := `{"model":"llama3.2:3b","messages":[{"role":"user","content":"`
+	suffix := `"}]}`
+	padLen := int(limit) - len(prefix) - len(suffix)
+	payload := prefix + strings.Repeat("a", padLen) + suffix
+	if int64(len(payload)) != limit {
+		t.Fatalf("payload len = %d, want %d", len(payload), limit)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (expanded body should be accepted by spanCapture); body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Wait for the async span emission goroutine to submit before defer proc.Stop() closes its channel.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		spans, searchErr := store.SearchSpans(ctx, storage.SpanQuery{
+			ProjectID: "local",
+			StartTime: time.Now().Add(-1 * time.Minute),
+			EndTime:   time.Now().Add(1 * time.Minute),
+			Kind:      storage.SpanKindLLM,
+			PageSize:  10,
+		})
+		if searchErr == nil && len(spans.Spans) > 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for async span submission")
+}
+
+func TestSpanCapture_MaxRequestBodyBytes_RejectsWithoutForwarding(t *testing.T) {
+	called := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+
+	proc := processor.New(nil, costcalc.New(), 10)
+	handler := newSpanCaptureWithLimit(next, proc, nil, 64)
+
+	oversized := fmt.Sprintf(`{"model":"llama3.2:3b","messages":[{"role":"user","content":%q}]}`, strings.Repeat("z", 128))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413; body = %s", rec.Code, rec.Body.String())
+	}
+	if called {
+		t.Fatal("next handler was called after MaxBytesReader overflow; should reject without forwarding")
+	}
+}
+
+func TestBuildCloudProxy_MaxRequestBodyBytes(t *testing.T) {
+	cfgDefault := Config{
+		Providers: []LocalProvider{{Name: "anthropic-direct", Models: []string{"claude-sonnet-4"}}},
+	}
+	cpDef, _, _ := buildCloudProxy(cfgDefault, nil)
+	if cpDef == nil {
+		t.Fatal("expected buildCloudProxy to succeed for anthropic-direct")
+	}
+	if cpDef.MaxRequestBodyBytes() != proxy.DefaultMaxRequestBodyBytes {
+		t.Errorf("default MaxRequestBodyBytes() = %d, want %d", cpDef.MaxRequestBodyBytes(), proxy.DefaultMaxRequestBodyBytes)
+	}
+
+	const wantLimit int64 = 64 << 20
+	cfgCustom := Config{
+		Providers:           []LocalProvider{{Name: "anthropic-direct", Models: []string{"claude-sonnet-4"}}},
+		MaxRequestBodyBytes: wantLimit,
+	}
+	cpCustom, _, _ := buildCloudProxy(cfgCustom, nil)
+	if cpCustom == nil {
+		t.Fatal("expected buildCloudProxy with custom limit to succeed for anthropic-direct")
+	}
+	if cpCustom.MaxRequestBodyBytes() != wantLimit {
+		t.Errorf("custom MaxRequestBodyBytes() = %d, want %d", cpCustom.MaxRequestBodyBytes(), wantLimit)
 	}
 }

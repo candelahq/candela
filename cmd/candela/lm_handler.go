@@ -25,15 +25,16 @@ import (
 // It intercepts /v1/models (merging local + remote + cloud models) and
 // /v1/chat/completions (routing to local runtime, cloud proxy, or remote server).
 type lmHandler struct {
-	mgr              *runtime.Manager       // local runtime manager (may be nil)
-	remoteProxy      *httputil.ReverseProxy // proxy to remote Candela server
-	localProxy       *httputil.ReverseProxy // proxy to local runtime (e.g. Ollama)
-	localHandler     http.Handler           // localProxy wrapped with optional span capture
-	cloudProxy       *proxy.Proxy           // direct cloud proxy (solo + cloud mode)
-	cloudModels      map[string]string      // model ID → provider name
-	calc             *costcalc.Calculator   // pricing calculator (for filtering unpriced models)
-	soloMode         bool                   // true = solo mode (use embedded cloud models), false = team mode
-	defaultMaxTokens int                    // injected when client omits max_tokens (default: 8192)
+	mgr                 *runtime.Manager       // local runtime manager (may be nil)
+	remoteProxy         *httputil.ReverseProxy // proxy to remote Candela server
+	localProxy          *httputil.ReverseProxy // proxy to local runtime (e.g. Ollama)
+	localHandler        http.Handler           // localProxy wrapped with optional span capture
+	cloudProxy          *proxy.Proxy           // direct cloud proxy (solo + cloud mode)
+	cloudModels         map[string]string      // model ID → provider name
+	calc                *costcalc.Calculator   // pricing calculator (for filtering unpriced models)
+	soloMode            bool                   // true = solo mode (use embedded cloud models), false = team mode
+	defaultMaxTokens    int                    // injected when client omits max_tokens (default: 8192)
+	maxRequestBodyBytes int64                  // incoming request body limit in bytes (0 = default 32 MiB)
 
 	// Model caches stored as atomic.Value holding map[string]bool.
 	// Updated atomically by swapping the entire map — no in-place mutation.
@@ -319,10 +320,17 @@ func (h *lmHandler) fetchRemoteModels(r *http.Request) []openaiModel {
 	return resp.Data
 }
 
+func (h *lmHandler) effectiveMaxRequestBodyBytes() int64 {
+	if h.maxRequestBodyBytes > 0 {
+		return h.maxRequestBodyBytes
+	}
+	return proxy.DefaultMaxRequestBodyBytes
+}
+
 // serveChat routes chat completions to local runtime, cloud proxy, or remote server.
 func (h *lmHandler) serveChat(w http.ResponseWriter, r *http.Request) {
-	// Read body to peek at the model field (32 MiB limit to prevent OOM).
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, proxy.DefaultMaxRequestBodyBytes))
+	// Read body to peek at the model field (bounded by maxRequestBodyBytes to prevent OOM).
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.effectiveMaxRequestBodyBytes()))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -333,6 +341,7 @@ func (h *lmHandler) serveChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.Body.Close()
+	origLen := len(body)
 
 	var req struct {
 		Model     string `json:"model"`
@@ -415,6 +424,9 @@ func (h *lmHandler) serveChat(w http.ResponseWriter, r *http.Request) {
 	// keep_alive, and options — don't strip them.
 	if h.isLocalModel(req.Model) {
 		slog.Debug("lm handler: routing to local runtime", "model", req.Model)
+		if delta := int64(len(body) - origLen); delta > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyBodyExpansion{}, min(delta, maxInternalBodyExpansion)))
+		}
 		h.localHandler.ServeHTTP(w, r)
 		return
 	}

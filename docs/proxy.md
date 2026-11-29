@@ -615,6 +615,13 @@ Deploy via MDM or place at `/Library/Application Support/Antigravity/admin_setti
 }
 ```
 
+### Routing Behavior & Verification
+
+- **Without env vars or `admin_settings.json`:** Antigravity falls back to Google's standard backend directly (bypassing Candela, with no spans or cost attribution).
+- **Shell exports vs. IDE:** `AGY_LLM_GATEWAY_*` in shell profiles only covers the `agy` CLI; the Antigravity desktop app and IDE integrations require `admin_settings.json`.
+- **Fail-closed when configured:** Once `AGY_LLM_GATEWAY_*` or `admin_settings.json` is configured, requests fail closed (`connection refused`) if `candela` is stopped rather than silently bypassing the proxy.
+- **Verify routing:** Confirm calls appear in Candela's trace UI (`_local/` or your remote UI) with `provider = gemini-vertex`.
+
 ---
 
 ## 📡 What is Captured?

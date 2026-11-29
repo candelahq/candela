@@ -527,3 +527,31 @@ server:
 		t.Errorf("expected error to mention multiple YAML documents, got: %v", err)
 	}
 }
+
+func TestParseConfig_GatewayHardeningEnvVars(t *testing.T) {
+	yamlData := `
+proxy:
+  max_request_body_bytes: 1048576
+  passthrough_headers:
+    - X-Existing-Header
+`
+	t.Setenv("CANDELA_MAX_REQUEST_BODY_BYTES", "33554432")
+	t.Setenv("CANDELA_PASSTHROUGH_HEADERS", "X-Corporate-BU, X-Team-ID , ")
+
+	cfg, err := parseConfig([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.Proxy.MaxRequestBodyBytes != 33554432 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 33554432", cfg.Proxy.MaxRequestBodyBytes)
+	}
+	wantHeaders := []string{"X-Existing-Header", "X-Corporate-BU", "X-Team-ID"}
+	if len(cfg.Proxy.PassthroughHeaders) != len(wantHeaders) {
+		t.Fatalf("PassthroughHeaders = %v, want %v", cfg.Proxy.PassthroughHeaders, wantHeaders)
+	}
+	for i, w := range wantHeaders {
+		if cfg.Proxy.PassthroughHeaders[i] != w {
+			t.Errorf("PassthroughHeaders[%d] = %q, want %q", i, cfg.Proxy.PassthroughHeaders[i], w)
+		}
+	}
+}

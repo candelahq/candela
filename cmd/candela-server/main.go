@@ -102,6 +102,8 @@ type Config struct {
 		MaxIdleConnsPerHost int                      `yaml:"max_idle_conns_per_host"` // Idle connections per upstream host
 		MaxConnsPerHost     int                      `yaml:"max_conns_per_host"`      // Hard cap per upstream host
 		MaxContentLen       int                      `yaml:"max_content_len"`         // Max body/content len in bytes (#708)
+		MaxRequestBodyBytes int64                    `yaml:"max_request_body_bytes"`  // Max incoming request body size in bytes (default: 32 MiB)
+		PassthroughHeaders  []string                 `yaml:"passthrough_headers"`     // Extra header names forwarded upstream
 		LMStudio            struct {
 			Enabled bool                `yaml:"enabled"`
 			Port    int                 `yaml:"port"`
@@ -920,6 +922,8 @@ func main() {
 				MaxIdleConnsPerHost: cfg.Proxy.MaxIdleConnsPerHost,
 				MaxConnsPerHost:     cfg.Proxy.MaxConnsPerHost,
 				MaxContentLen:       cfg.Proxy.MaxContentLen,
+				MaxRequestBodyBytes: cfg.Proxy.MaxRequestBodyBytes,
+				PassthroughHeaders:  cfg.Proxy.PassthroughHeaders,
 			}, proc, calc)
 			if err != nil {
 				slog.Error("invalid proxy configuration", "error", err)
@@ -1425,14 +1429,17 @@ func parseConfig(data []byte) (*Config, error) {
 	// Auth: allowed service accounts — env var override (comma-separated).
 	// This lets Terraform / Cloud Run inject SAs without a config.yaml mount.
 	if env := os.Getenv("CANDELA_ALLOWED_SERVICE_ACCOUNTS"); env != "" {
-		var sas []string
-		for _, s := range strings.Split(env, ",") {
-			trimmed := strings.TrimSpace(s)
-			if trimmed != "" {
-				sas = append(sas, trimmed)
-			}
+		cfg.Auth.AllowedServiceAccounts = append(cfg.Auth.AllowedServiceAccounts, splitCommaTrimmed(env)...)
+	}
+
+	// Proxy hardening overrides — env vars for containerized / Cloud Run deployments.
+	if env := os.Getenv("CANDELA_MAX_REQUEST_BODY_BYTES"); env != "" {
+		if val, err := strconv.ParseInt(env, 10, 64); err == nil && val > 0 {
+			cfg.Proxy.MaxRequestBodyBytes = val
 		}
-		cfg.Auth.AllowedServiceAccounts = append(cfg.Auth.AllowedServiceAccounts, sas...)
+	}
+	if env := os.Getenv("CANDELA_PASSTHROUGH_HEADERS"); env != "" {
+		cfg.Proxy.PassthroughHeaders = append(cfg.Proxy.PassthroughHeaders, splitCommaTrimmed(env)...)
 	}
 
 	// Service account default daily budget — env var override.
@@ -1451,6 +1458,16 @@ func parseConfig(data []byte) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func splitCommaTrimmed(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func loadConfig() (*Config, error) {

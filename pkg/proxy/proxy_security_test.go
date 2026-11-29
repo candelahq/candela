@@ -88,8 +88,8 @@ func TestHandleProxy_MaxBytesError413(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	// Create a body larger than the 10MB limit.
-	bigBody := strings.Repeat("x", 11<<20) // 11MB
+	// Create a body larger than the default 32 MiB limit.
+	bigBody := strings.Repeat("x", int(DefaultMaxRequestBodyBytes)+1)
 	req, _ := http.NewRequest("POST", srv.URL+"/proxy/openai/v1/chat/completions",
 		strings.NewReader(bigBody))
 	req.Header.Set("Content-Type", "application/json")

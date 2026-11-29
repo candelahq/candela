@@ -22,6 +22,8 @@ These are used by the container entrypoint (`deploy/entrypoint.sh`) to generate 
 | `CANDELA_PROXY_ENABLED` | `false` | Enable the LLM API proxy |
 | `CANDELA_VERTEX_PROJECT` | _(empty)_ | GCP project for Vertex AI (required for Anthropic proxy) |
 | `CANDELA_VERTEX_REGION` | `us-east5` | Vertex AI region override (must have Claude access). Default: `us-central1` for sidecar, `us-east5` for server. |
+| `CANDELA_MAX_REQUEST_BODY_BYTES` | `33554432` (`32 MiB`) | Max incoming request body size in bytes (`http.MaxBytesReader`). |
+| `CANDELA_PASSTHROUGH_HEADERS` | _(empty)_ | Comma-separated list of additional HTTP header names to forward upstream (security-sensitive and hop-by-hop headers are blocked). |
 
 
 ### Authentication

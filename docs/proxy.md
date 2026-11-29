@@ -456,6 +456,15 @@ proxy:
   # Also automatically scrubs API keys, PEM private keys, SSNs, and emails.
   # Default: 1000 characters. Set to -1 for unlimited length (scrubbing still applies).
   max_content_len: 1000
+
+  # Max incoming request body size in bytes (default: 33554432 / 32 MiB)
+  max_request_body_bytes: 33554432
+
+  # Optional extra headers forwarded upstream (e.g. Antigravity customHeaders).
+  # Security-sensitive headers (Authorization, Cookie, Host, X-Api-Key,
+  # X-Goog-Api-Key, Traceparent, X-Candela-*, X-Goog-IAP-*) are blocked.
+  passthrough_headers:
+    - X-Corporate-BU
 ```
 
 ---

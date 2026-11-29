@@ -261,3 +261,151 @@ func TestEnterpriseGateway_GeminiVertex_TelemetryStub(t *testing.T) {
 		t.Errorf("telemetry stub should submit 0 spans, got %d", len(spans))
 	}
 }
+
+func TestEnterpriseGateway_MaxRequestBodyBytes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`)
+	}))
+	defer upstream.Close()
+
+	defaultProxy, _ := newEnterpriseGatewayTestProxy(t, upstream.URL)
+	if defaultProxy.MaxRequestBodyBytes() != DefaultMaxRequestBodyBytes {
+		t.Fatalf("default MaxRequestBodyBytes = %d, want %d", defaultProxy.MaxRequestBodyBytes(), DefaultMaxRequestBodyBytes)
+	}
+
+	submitter := &mockSubmitter{}
+	p, err := New(Config{
+		Providers: []Provider{
+			{
+				Name:        "gemini-vertex",
+				UpstreamURL: upstream.URL,
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sa-token"}),
+				PathRewriter: &VertexAIGooglePathRewriter{
+					ProjectID: "test-proj",
+					Region:    "global",
+				},
+			},
+		},
+		ProjectID:           "test-proj",
+		MaxRequestBodyBytes: 256,
+	}, submitter, costcalc.New())
+	if err != nil {
+		t.Fatalf("proxy.New failed: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	p.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	smallPayload := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	respSmall, err := http.Post(srv.URL+"/proxy/gemini-vertex/v1beta/models/gemini-4-neon:generateContent", "application/json", strings.NewReader(smallPayload))
+	if err != nil {
+		t.Fatalf("small request failed: %v", err)
+	}
+	_ = respSmall.Body.Close()
+	if respSmall.StatusCode != http.StatusOK {
+		t.Fatalf("small request status = %d, want 200", respSmall.StatusCode)
+	}
+
+	largePayload := fmt.Sprintf(`{"contents":[{"role":"user","parts":[{"text":"%s"}]}]}`, strings.Repeat("a", 300))
+	respLarge, err := http.Post(srv.URL+"/proxy/gemini-vertex/v1beta/models/gemini-4-neon:generateContent", "application/json", strings.NewReader(largePayload))
+	if err != nil {
+		t.Fatalf("large request failed: %v", err)
+	}
+	_ = respLarge.Body.Close()
+	if respLarge.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("large request status = %d, want 413", respLarge.StatusCode)
+	}
+}
+
+func TestEnterpriseGateway_PassthroughHeadersAndBlocklist(t *testing.T) {
+	var gotBU, gotTeam, gotCookie, gotAuth, gotCandela, gotIAP, gotTraceparent string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBU = r.Header.Get("X-Corporate-BU")
+		gotTeam = r.Header.Get("X-Team-ID")
+		gotCookie = r.Header.Get("Cookie")
+		gotAuth = r.Header.Get("Authorization")
+		gotCandela = r.Header.Get("X-Candela-Auth")
+		gotIAP = r.Header.Get("X-Goog-IAP-JWT-Assertion")
+		gotTraceparent = r.Header.Get("Traceparent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`)
+	}))
+	defer upstream.Close()
+
+	p, err := New(Config{
+		Providers: []Provider{
+			{
+				Name:        "gemini-vertex",
+				UpstreamURL: upstream.URL,
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sa-token"}),
+				PathRewriter: &VertexAIGooglePathRewriter{
+					ProjectID: "test-proj",
+					Region:    "global",
+				},
+			},
+		},
+		ProjectID: "test-proj",
+		PassthroughHeaders: []string{
+			"x-corporate-bu",
+			" X-Team-Id ",
+			"Authorization",
+			"Cookie",
+			"Host",
+			"X-Candela-Auth",
+			"X-Goog-IAP-JWT-Assertion",
+			"Traceparent",
+		},
+	}, &mockSubmitter{}, costcalc.New())
+	if err != nil {
+		t.Fatalf("proxy.New failed: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	p.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/proxy/gemini-vertex/v1beta/models/gemini-4-neon:generateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Corporate-BU", "ai-platforms")
+	req.Header.Set("X-Team-ID", "team-core")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("Authorization", "Bearer client-secret")
+	req.Header.Set("X-Candela-Auth", "Bearer internal-jwt")
+	req.Header.Set("X-Goog-IAP-JWT-Assertion", "iap-jwt")
+	req.Header.Set("Traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if gotBU != "ai-platforms" {
+		t.Errorf("X-Corporate-BU = %q, want %q", gotBU, "ai-platforms")
+	}
+	if gotTeam != "team-core" {
+		t.Errorf("X-Team-ID = %q, want %q", gotTeam, "team-core")
+	}
+	if gotCookie != "" {
+		t.Errorf("Cookie leaked upstream: %q", gotCookie)
+	}
+	if gotCandela != "" {
+		t.Errorf("X-Candela-Auth leaked upstream: %q", gotCandela)
+	}
+	if gotIAP != "" {
+		t.Errorf("X-Goog-IAP-JWT-Assertion leaked upstream: %q", gotIAP)
+	}
+	if gotAuth != "Bearer sa-token" {
+		t.Errorf("Authorization = %q, want managed SA token (client Authorization must be blocked)", gotAuth)
+	}
+	if gotTraceparent == "00-11111111111111111111111111111111-2222222222222222-01" || gotTraceparent == "" {
+		t.Errorf("Traceparent should be rewritten by proxy, got %q", gotTraceparent)
+	}
+}

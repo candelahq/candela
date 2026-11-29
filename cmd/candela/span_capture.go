@@ -42,8 +42,8 @@ func (s *spanCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 
-	// Read and replay request body (capped at 10MB).
-	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+	// Read and replay request body (capped at 32 MiB).
+	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, proxy.DefaultMaxRequestBodyBytes))
 	if err != nil {
 		s.next.ServeHTTP(w, r)
 		return

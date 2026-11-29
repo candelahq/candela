@@ -321,8 +321,8 @@ func (h *lmHandler) fetchRemoteModels(r *http.Request) []openaiModel {
 
 // serveChat routes chat completions to local runtime, cloud proxy, or remote server.
 func (h *lmHandler) serveChat(w http.ResponseWriter, r *http.Request) {
-	// Read body to peek at the model field (10MB limit to prevent OOM).
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<20))
+	// Read body to peek at the model field (32 MiB limit to prevent OOM).
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, proxy.DefaultMaxRequestBodyBytes))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

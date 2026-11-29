@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -498,5 +500,39 @@ func TestResolvePort_WithConfigFlag(t *testing.T) {
 	p = resolvePort([]string{"--config=" + cfgPath})
 	if p != 9999 {
 		t.Errorf("resolvePort = %d, want 9999 (from --config=)", p)
+	}
+}
+
+func TestThoughtCaptureWriter_BoundedBuffer(t *testing.T) {
+	rec := httptest.NewRecorder()
+	cw := &thoughtCaptureWriter{
+		ResponseWriter: rec,
+		buf:            &bytes.Buffer{},
+		maxBytes:       8,
+	}
+
+	if _, err := cw.Write([]byte("12345")); err != nil {
+		t.Fatalf("first write failed: %v", err)
+	}
+	if _, err := cw.Write([]byte("67890abcd")); err != nil {
+		t.Fatalf("second write failed: %v", err)
+	}
+
+	if got := cw.buf.String(); got != "12345678" {
+		t.Errorf("captured buffer = %q, want %q (bounded at maxBytes=8)", got, "12345678")
+	}
+	if got := rec.Body.String(); got != "1234567890abcd" {
+		t.Errorf("downstream response = %q, want full payload %q", got, "1234567890abcd")
+	}
+}
+
+func TestConfig_MaxRequestBodyBytes(t *testing.T) {
+	var def Config
+	if got := def.maxRequestBodyBytes(); got != 32<<20 {
+		t.Errorf("default maxRequestBodyBytes() = %d, want %d", got, 32<<20)
+	}
+	custom := Config{MaxRequestBodyBytes: 4096}
+	if got := custom.maxRequestBodyBytes(); got != 4096 {
+		t.Errorf("custom maxRequestBodyBytes() = %d, want 4096", got)
 	}
 }

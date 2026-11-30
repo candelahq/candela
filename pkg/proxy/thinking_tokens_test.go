@@ -86,6 +86,18 @@ func TestExtractStreamingThinkingTokens(t *testing.T) {
 			want:     75,
 		},
 		{
+			name:     "google clipped prefix earlier metadata supplies thoughts",
+			provider: "google",
+			data:     `truncated":1},{"usageMetadata":{"thoughtsTokenCount":75}},{"usageMetadata":{"candidatesTokenCount":20}}]`,
+			want:     75,
+		},
+		{
+			name:     "google clipped prefix last positive wins",
+			provider: "google",
+			data:     `truncated":1},{"usageMetadata":{"thoughtsTokenCount":75}},{"usageMetadata":{"candidatesTokenCount":20,"thoughtsTokenCount":120}}]`,
+			want:     120,
+		},
+		{
 			name:     "openai sse",
 			provider: "openai",
 			data:     "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":90,\"completion_tokens_details\":{\"reasoning_tokens\":70}}}\ndata: [DONE]\n",

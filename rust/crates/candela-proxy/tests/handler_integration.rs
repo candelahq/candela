@@ -680,19 +680,28 @@ async fn proxy_cache_tokens_streaming() {
 /// Start a mock upstream serving a >10 MiB SSE stream where the head reports
 /// `cached_tokens: 100` and the tail (after 10 MiB) corrects it to `60`.
 async fn start_capped_streaming_upstream() -> (String, Arc<String>) {
-    let mut expected = String::from(
+    start_capped_streaming_upstream_with_chunks(
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\n",
-    );
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\ndata: [DONE]\n\n",
+    )
+    .await
+}
+
+/// Start a mock upstream serving a >10 MiB SSE stream with custom head and tail chunks
+/// so StreamTap caps head and fills tail.
+async fn start_capped_streaming_upstream_with_chunks(
+    head_chunk: &str,
+    tail_chunk: &str,
+) -> (String, Arc<String>) {
+    let mut expected = String::from(head_chunk);
     let filler = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
     // Exceed MAX_HEAD (10 MiB = 10_485_760 bytes) so StreamTap caps head and fills tail.
     let repeat_count = (10_600_000 / filler.len()) + 1;
-    expected.reserve(repeat_count * filler.len() + 256);
+    expected.reserve(repeat_count * filler.len() + tail_chunk.len());
     for _ in 0..repeat_count {
         expected.push_str(filler);
     }
-    expected.push_str(
-        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\ndata: [DONE]\n\n",
-    );
+    expected.push_str(tail_chunk);
     let payload = Arc::new(expected);
     let route_payload = Arc::clone(&payload);
     let app = Router::new().route(
@@ -861,5 +870,53 @@ async fn proxy_skips_stream_usage_option_on_responses_endpoint() {
     assert!(
         echoed.get("stream_options").is_none(),
         "Responses API must not receive stream_options.include_usage"
+    );
+}
+
+/// INT-20: A capped (>10 MiB) stream merges tail thinking_tokens when the head lacks final usage.
+#[tokio::test]
+async fn proxy_thinking_tokens_capped_stream() {
+    let (upstream_url, expected_body) = start_capped_streaming_upstream_with_chunks(
+        "",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":45,\"completion_tokens_details\":{\"reasoning_tokens\":25}}}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+    let submitter = Arc::new(TestSubmitter::new());
+    let (proxy_url, _) = start_proxy(&upstream_url, submitter.clone()).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/proxy/openai/v1/chat/completions", proxy_url))
+        .header("content-type", "application/json")
+        .json(&serde_json::json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "messages": [{"role": "user", "content": "capped thinking stream test"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert_eq!(body, *expected_body);
+
+    let mut spans = Vec::new();
+    for _ in 0..40 {
+        spans = submitter.captured_spans();
+        if !spans.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(spans.len(), 1, "exactly one span should be captured");
+    let gen_ai = spans[0].gen_ai.as_ref().unwrap();
+    assert_eq!(gen_ai.input_tokens, 100);
+    assert_eq!(gen_ai.output_tokens, 45);
+    assert_eq!(gen_ai.thinking_tokens, 25);
+    assert_eq!(
+        spans[0].attributes.get("gen_ai.usage.thinking_tokens"),
+        Some(&"25".to_string())
     );
 }

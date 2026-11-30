@@ -151,6 +151,9 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         if tail_usage.output_tokens > 0 {
             usage.output_tokens = tail_usage.output_tokens;
         }
+        if tail_usage.thinking_tokens > 0 {
+            usage.thinking_tokens = tail_usage.thinking_tokens;
+        }
         usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
         head_cache.merge(tail_cache)
     } else {

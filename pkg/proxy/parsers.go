@@ -766,17 +766,28 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 		}
 	}
 	if val == 0 {
-		if idx := bytes.LastIndex(data, []byte(`"usageMetadata"`)); idx >= 0 {
-			relOpen := bytes.IndexByte(data[idx:], '{')
-			if relOpen >= 0 {
-				var meta map[string]interface{}
-				dec := json.NewDecoder(bytes.NewReader(data[idx+relOpen:]))
-				if err := dec.Decode(&meta); err == nil {
-					if v := toInt64(meta[field]); v > 0 {
-						val = v
+		needle := []byte(`"usageMetadata"`)
+		searchEnd := len(data)
+		for searchEnd > 0 {
+			idx := bytes.LastIndex(data[:searchEnd], needle)
+			if idx < 0 {
+				break
+			}
+			rest := bytes.TrimSpace(data[idx+len(needle):])
+			if bytes.HasPrefix(rest, []byte(":")) {
+				rest = bytes.TrimSpace(rest[1:])
+				if bytes.HasPrefix(rest, []byte("{")) {
+					var meta map[string]interface{}
+					dec := json.NewDecoder(bytes.NewReader(rest))
+					if err := dec.Decode(&meta); err == nil {
+						if v := toInt64(meta[field]); v > 0 {
+							val = v
+							break
+						}
 					}
 				}
 			}
+			searchEnd = idx
 		}
 	}
 	return val

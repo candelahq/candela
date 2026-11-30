@@ -111,6 +111,11 @@ type GenAIAttributes struct {
 	CacheReadTokens     int64 `json:"cache_read_tokens,omitempty"`
 	CacheCreationTokens int64 `json:"cache_creation_tokens,omitempty"`
 
+	// ThinkingTokens is a subset of OutputTokens: the reasoning ("thinking")
+	// tokens reported by the provider (Google thoughtsTokenCount or OpenAI
+	// completion_tokens_details.reasoning_tokens).
+	ThinkingTokens int64 `json:"thinking_tokens,omitempty"`
+
 	// CacheCostUSD is the USD charged for the cache read and write tokens of
 	// this request. The rest of CostUSD is what the fresh tokens cost.
 	CacheCostUSD float64 `json:"cache_cost_usd,omitempty"`
@@ -299,6 +304,8 @@ type UsageSummary struct {
 	TotalPromptTokens int64
 	// TotalCacheCostUSD is what the cache tokens cost, in USD.
 	TotalCacheCostUSD float64
+	// TotalThinkingTokens is the sum of reasoning tokens (subset of TotalOutputTokens).
+	TotalThinkingTokens int64
 }
 
 // UsageQuery defines filters for usage summary queries.
@@ -348,8 +355,9 @@ type ModelUsage struct {
 	CacheReadTokens     int64
 	CacheCreationTokens int64
 	// PromptTokens and CacheCostUSD aggregate the per-request values.
-	PromptTokens int64
-	CacheCostUSD float64
+	PromptTokens   int64
+	CacheCostUSD   float64
+	ThinkingTokens int64
 }
 
 type JobUsageSummary struct {

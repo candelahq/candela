@@ -14,6 +14,7 @@ use serde_json::Value;
 pub struct TokenUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub thinking_tokens: i64,
     pub total_tokens: i64,
 }
 
@@ -401,6 +402,12 @@ impl ProviderParser for OpenAIParser {
                 .get("completion_tokens")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
+            let thinking = u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0);
             let total = u
                 .get("total_tokens")
                 .and_then(|v| v.as_i64())
@@ -408,6 +415,7 @@ impl ProviderParser for OpenAIParser {
             TokenUsage {
                 input_tokens: input,
                 output_tokens: output,
+                thinking_tokens: thinking,
                 total_tokens: total,
             }
         } else {
@@ -465,6 +473,13 @@ impl ProviderParser for OpenAIParser {
                     .get("completion_tokens")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
+                if let Some(reasoning) = u
+                    .get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+                    .and_then(|v| v.as_i64())
+                {
+                    usage.thinking_tokens = reasoning.max(0);
+                }
                 usage.total_tokens = u
                     .get("total_tokens")
                     .and_then(|v| v.as_i64())
@@ -517,6 +532,7 @@ impl ProviderParser for AnthropicParser {
             TokenUsage {
                 input_tokens: input,
                 output_tokens: output,
+                thinking_tokens: 0,
                 total_tokens: input.saturating_add(output),
             }
         } else {
@@ -589,6 +605,7 @@ impl ProviderParser for AnthropicParser {
         let usage = TokenUsage {
             input_tokens,
             output_tokens,
+            thinking_tokens: 0,
             total_tokens: input_tokens.saturating_add(output_tokens),
         };
 
@@ -625,23 +642,11 @@ impl ProviderParser for GoogleParser {
             Err(_) => return (String::new(), TokenUsage::default()),
         };
 
-        let usage = if let Some(meta) = val.get("usageMetadata").and_then(|m| m.as_object()) {
-            let input = meta
-                .get("promptTokenCount")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let output = meta
-                .get("candidatesTokenCount")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            TokenUsage {
-                input_tokens: input,
-                output_tokens: output,
-                total_tokens: input.saturating_add(output),
-            }
-        } else {
-            TokenUsage::default()
-        };
+        let usage = val
+            .get("usageMetadata")
+            .and_then(|m| m.as_object())
+            .map(google_usage_from_meta)
+            .unwrap_or_default();
 
         let content = val
             .get("candidates")
@@ -709,11 +714,12 @@ impl ProviderParser for GoogleParser {
 
 fn google_usage_from_meta(meta: &serde_json::Map<String, Value>) -> TokenUsage {
     let input = int_field(meta, "promptTokenCount");
-    let output = int_field(meta, "candidatesTokenCount")
-        .saturating_add(int_field(meta, "thoughtsTokenCount"));
+    let thinking = int_field(meta, "thoughtsTokenCount");
+    let output = int_field(meta, "candidatesTokenCount").saturating_add(thinking);
     TokenUsage {
         input_tokens: input,
         output_tokens: output,
+        thinking_tokens: thinking,
         total_tokens: input.saturating_add(output),
     }
 }
@@ -1232,5 +1238,25 @@ mod tests {
         let (_, usage) = extract_streaming_usage("google", clipped);
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 50);
+    }
+
+    #[test]
+    fn extracts_thinking_tokens_for_google_and_openai() {
+        let google = br#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50,"thoughtsTokenCount":300,"totalTokenCount":1350}}"#;
+        let (_, g_usage) = extract_response_usage("google", google);
+        assert_eq!(g_usage.input_tokens, 1000);
+        assert_eq!(g_usage.output_tokens, 350);
+        assert_eq!(g_usage.thinking_tokens, 300);
+
+        let openai = br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":350,"total_tokens":1350,"completion_tokens_details":{"reasoning_tokens":300}}}"#;
+        let (_, o_usage) = extract_response_usage("openai", openai);
+        assert_eq!(o_usage.input_tokens, 1000);
+        assert_eq!(o_usage.output_tokens, 350);
+        assert_eq!(o_usage.thinking_tokens, 300);
+
+        let openai_sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":90,\"completion_tokens_details\":{\"reasoning_tokens\":70}}}\ndata: [DONE]\n";
+        let (_, s_usage) = extract_streaming_usage("openai", openai_sse);
+        assert_eq!(s_usage.output_tokens, 90);
+        assert_eq!(s_usage.thinking_tokens, 70);
     }
 }

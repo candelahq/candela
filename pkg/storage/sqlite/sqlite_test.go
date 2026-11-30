@@ -970,7 +970,8 @@ func TestPromptTokensAndCacheCostRoundTrip(t *testing.T) {
 				InputTokens: 121, OutputTokens: 12, TotalTokens: 133,
 				CostUSD: 0.000543, PromptTokens: 190,
 				CacheReadTokens: 80, CacheCreationTokens: 10,
-				CacheCostUSD: 6.15e-5,
+				CacheCostUSD:   6.15e-5,
+				ThinkingTokens: 7,
 			},
 		},
 		{
@@ -1002,6 +1003,9 @@ func TestPromptTokensAndCacheCostRoundTrip(t *testing.T) {
 		}
 		if diff := got.CacheCostUSD - 6.15e-5; diff > 1e-12 || diff < -1e-12 {
 			t.Errorf("GetTrace CacheCostUSD = %g, want 6.15e-05", got.CacheCostUSD)
+		}
+		if got.ThinkingTokens != 7 {
+			t.Errorf("GetTrace ThinkingTokens = %d, want 7", got.ThinkingTokens)
 		}
 	}
 

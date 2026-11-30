@@ -767,7 +767,7 @@ async fn start_google_streaming_upstream() -> String {
         post(|| async {
             (
                 [("content-type", "application/json")],
-                "[{\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10}},{\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50,\"cachedContentTokenCount\":80}}]",
+                "[{\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10}},{\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50,\"thoughtsTokenCount\":25,\"cachedContentTokenCount\":80}}]",
             )
         }),
     );
@@ -819,7 +819,8 @@ async fn proxy_google_stream_generate_content_detects_streaming() {
         .expect("native Gemini span should resolve model from URL path");
     assert_eq!(gen_ai.model, "gemini-2.5-flash");
     assert_eq!(gen_ai.input_tokens, 100);
-    assert_eq!(gen_ai.output_tokens, 50);
+    assert_eq!(gen_ai.output_tokens, 75);
+    assert_eq!(gen_ai.thinking_tokens, 25);
     assert_eq!(gen_ai.cache_read_tokens, 80);
     assert_eq!(
         spans[0].attributes.get("llm.streaming"),
@@ -828,6 +829,10 @@ async fn proxy_google_stream_generate_content_detects_streaming() {
     assert_eq!(
         spans[0].attributes.get("gen_ai.usage.cache_read_tokens"),
         Some(&"80".to_string())
+    );
+    assert_eq!(
+        spans[0].attributes.get("gen_ai.usage.thinking_tokens"),
+        Some(&"25".to_string())
     );
 }
 

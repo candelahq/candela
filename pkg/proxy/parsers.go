@@ -724,22 +724,30 @@ func extractOpenAIStreamingCache(data []byte) CacheTokens {
 }
 
 func extractGoogleStreamingCache(data []byte) CacheTokens {
-	var ct CacheTokens
-	// Google streaming returns SSE (?alt=sse), JSON array, or newline-delimited JSON.
-	// The last chunk contains usageMetadata.
+	return CacheTokens{
+		CacheReadTokens: extractGoogleStreamingMetaField(data, "cachedContentTokenCount"),
+	}
+}
+
+// extractGoogleStreamingMetaField extracts the last positive integer field from
+// Google usageMetadata across SSE, JSON array, NDJSON, and clipped-prefix responses.
+func extractGoogleStreamingMetaField(data []byte, field string) int64 {
+	var val int64
 	var chunks []map[string]interface{}
 	if sseChunks := extractGoogleSSEChunks(data); len(sseChunks) > 0 {
 		for _, chunk := range sseChunks {
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				if v := toInt64(meta["cachedContentTokenCount"]); v > 0 {
-					ct.CacheReadTokens = v
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
 				}
 			}
 		}
 	} else if err := json.Unmarshal(data, &chunks); err == nil {
 		for _, chunk := range chunks {
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
+				}
 			}
 		}
 	} else {
@@ -751,23 +759,85 @@ func extractGoogleStreamingCache(data []byte) CacheTokens {
 				break
 			}
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
+				}
 			}
 		}
 	}
-	if ct.CacheReadTokens == 0 {
+	if val == 0 {
 		if idx := bytes.LastIndex(data, []byte(`"usageMetadata"`)); idx >= 0 {
 			relOpen := bytes.IndexByte(data[idx:], '{')
 			if relOpen >= 0 {
 				var meta map[string]interface{}
 				dec := json.NewDecoder(bytes.NewReader(data[idx+relOpen:]))
 				if err := dec.Decode(&meta); err == nil {
-					ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
+					if v := toInt64(meta[field]); v > 0 {
+						val = v
+					}
 				}
 			}
 		}
 	}
-	return ct
+	return val
+}
+
+// extractThinkingTokens extracts reasoning/thinking token counts from a
+// standard (non-streaming) JSON response body. The returned count is a subset
+// of outputTokens.
+func extractThinkingTokens(provider string, body []byte) int64 {
+	var resp map[string]interface{}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0
+	}
+
+	switch provider {
+	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+		if usage, ok := resp["usage"].(map[string]interface{}); ok {
+			if details, ok := usage["completion_tokens_details"].(map[string]interface{}); ok {
+				return max(toInt64(details["reasoning_tokens"]), 0)
+			}
+		}
+	case "google", "gemini-vertex":
+		if meta, ok := resp["usageMetadata"].(map[string]interface{}); ok {
+			return max(toInt64(meta["thoughtsTokenCount"]), 0)
+		}
+	}
+	return 0
+}
+
+// extractStreamingThinkingTokens extracts reasoning/thinking token counts from
+// accumulated SSE or JSON stream data.
+func extractStreamingThinkingTokens(provider string, data []byte) int64 {
+	switch provider {
+	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+		var thinking int64
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := strings.TrimPrefix(line, "data: ")
+			if payload == "[DONE]" {
+				continue
+			}
+			var chunk map[string]interface{}
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				continue
+			}
+			if usage, ok := chunk["usage"].(map[string]interface{}); ok {
+				if details, ok := usage["completion_tokens_details"].(map[string]interface{}); ok {
+					if v := toInt64(details["reasoning_tokens"]); v > 0 {
+						thinking = v
+					}
+				}
+			}
+		}
+		return thinking
+	case "google", "gemini-vertex":
+		return extractGoogleStreamingMetaField(data, "thoughtsTokenCount")
+	}
+	return 0
 }
 
 // injectStreamUsageOption ensures "stream_options": {"include_usage": true} is

@@ -84,6 +84,16 @@ fn add_cache_attrs(attrs: &mut BTreeMap<String, String>, cache: &CacheTokens) {
     }
 }
 
+/// Emit thinking/reasoning token count as a span attribute when non-zero.
+fn add_thinking_attr(attrs: &mut BTreeMap<String, String>, thinking_tokens: i64) {
+    if thinking_tokens > 0 {
+        attrs.insert(
+            "gen_ai.usage.thinking_tokens".into(),
+            thinking_tokens.to_string(),
+        );
+    }
+}
+
 /// Everything a streaming span needs that is known before the stream runs.
 struct StreamingSpanInputs {
     provider: String,
@@ -168,6 +178,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         attributes.insert("proxy.ttfb_ms".into(), ttfb.as_millis().to_string());
     }
     add_cache_attrs(&mut attributes, &cache);
+    add_thinking_attr(&mut attributes, usage.thinking_tokens);
 
     let span = Span {
         span_id: new_span_id(),
@@ -192,6 +203,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
                 input_content,
                 cache_read_tokens: cache.cache_read_tokens,
                 cache_creation_tokens: cache.cache_creation_tokens,
+                thinking_tokens: usage.thinking_tokens,
                 ..Default::default()
             })
         },
@@ -209,6 +221,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         provider = %provider,
         input_tokens = usage.input_tokens,
         output_tokens = usage.output_tokens,
+        thinking_tokens = usage.thinking_tokens,
         cache_read_tokens = cache.cache_read_tokens,
         cache_creation_tokens = cache.cache_creation_tokens,
         duration_ms = %captured.elapsed.as_millis(),
@@ -591,6 +604,7 @@ pub async fn proxy_handler(
         attributes.insert("candela.tenant_id".into(), tid.clone());
     }
     add_cache_attrs(&mut attributes, &cache_tokens);
+    add_thinking_attr(&mut attributes, usage.thinking_tokens);
 
     // Determine trace/span IDs from W3C context or generate new ones.
     let (trace_id, parent_span_id) = if let Some(ref ctx) = trace_ctx {
@@ -626,6 +640,7 @@ pub async fn proxy_handler(
                 output_content,
                 cache_read_tokens: cache_tokens.cache_read_tokens,
                 cache_creation_tokens: cache_tokens.cache_creation_tokens,
+                thinking_tokens: usage.thinking_tokens,
                 ..Default::default()
             })
         },

@@ -1686,3 +1686,226 @@ func assertUsage(t *testing.T, got *openAIUsage, prompt, completion, total int64
 		t.Errorf("cached_tokens = %d, want %d", got.PromptTokensDetails.CachedTokens, *cached)
 	}
 }
+
+// ====================================================================
+// ResponseFormat → OutputConfig Translation Tests
+// ====================================================================
+
+func TestTranslateRequest_ResponseFormatJSONSchema(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	reqBody := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [{"role": "user", "content": "Review this PR"}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "review_result",
+				"strict": true,
+				"schema": {
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"$id": "https://example.com/review.schema.json",
+					"type": "object",
+					"properties": {
+						"summary": {"type": "string"},
+						"nested": {
+							"type": "object",
+							"properties": {
+								"score": {"type": "integer"}
+							}
+						},
+						"findings": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": true,
+								"properties": {
+									"message": {"type": "string"}
+								}
+							}
+						},
+						"choice": {
+							"anyOf": [
+								{
+									"type": "object",
+									"properties": {"ok": {"type": "boolean"}}
+								},
+								{"type": "null"}
+							]
+						}
+					},
+					"$defs": {
+						"Meta": {
+							"properties": {"source": {"type": "string"}}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	out, _, err := translator.TranslateRequest([]byte(reqBody))
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+
+	if _, hasRF := parsed["response_format"]; hasRF {
+		t.Error("Anthropic request must not contain response_format")
+	}
+
+	oc, ok := parsed["output_config"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected output_config map, got %T (%v)", parsed["output_config"], parsed["output_config"])
+	}
+	format, ok := oc["format"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected output_config.format map, got %T", oc["format"])
+	}
+	if format["type"] != "json_schema" {
+		t.Errorf("format.type = %v, want json_schema", format["type"])
+	}
+
+	schema, ok := format["schema"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected schema map, got %T", format["schema"])
+	}
+	if _, exists := schema["$schema"]; exists {
+		t.Error("$schema should be stripped")
+	}
+	if _, exists := schema["$id"]; exists {
+		t.Error("$id should be stripped")
+	}
+	if ap, exists := schema["additionalProperties"]; !exists || ap != false {
+		t.Errorf("root additionalProperties = %v, want false", ap)
+	}
+
+	props := schema["properties"].(map[string]interface{})
+	nested := props["nested"].(map[string]interface{})
+	if ap, exists := nested["additionalProperties"]; !exists || ap != false {
+		t.Errorf("nested additionalProperties = %v, want false", ap)
+	}
+
+	findings := props["findings"].(map[string]interface{})
+	items := findings["items"].(map[string]interface{})
+	if ap := items["additionalProperties"]; ap != true {
+		t.Errorf("explicit items.additionalProperties = %v, want true (preserved)", ap)
+	}
+
+	choice := props["choice"].(map[string]interface{})
+	anyOf := choice["anyOf"].([]interface{})
+	branch0 := anyOf[0].(map[string]interface{})
+	if ap, exists := branch0["additionalProperties"]; !exists || ap != false {
+		t.Errorf("anyOf branch0 additionalProperties = %v, want false", ap)
+	}
+
+	defs := schema["$defs"].(map[string]interface{})
+	meta := defs["Meta"].(map[string]interface{})
+	if ap, exists := meta["additionalProperties"]; !exists || ap != false {
+		t.Errorf("$defs.Meta additionalProperties = %v, want false", ap)
+	}
+}
+
+func TestTranslateRequest_ResponseFormatIgnoredForTextAndJSONObject(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	for _, rfType := range []string{"text", "json_object"} {
+		reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"` + rfType + `"}}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest(%s): %v", rfType, err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, exists := parsed["output_config"]; exists {
+			t.Errorf("%s response_format should not set output_config", rfType)
+		}
+	}
+}
+
+func TestTranslateRequest_ResponseFormatWithToolsAndCacheControl(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	reqBody := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [
+			{"role": "system", "content": "You are a reviewer."},
+			{"role": "user", "content": "Inspect"}
+		],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "get_file",
+				"description": "Read a file",
+				"parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+			}
+		}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "out",
+				"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+			}
+		}
+	}`
+
+	out, _, err := translator.TranslateRequestWithModeAndTTL([]byte(reqBody), CachingAuto, CacheTTL5m)
+	if err != nil {
+		t.Fatalf("TranslateRequestWithModeAndTTL: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if _, ok := parsed["tools"].([]interface{}); !ok {
+		t.Error("expected tools in Anthropic request")
+	}
+	if _, ok := parsed["output_config"].(map[string]interface{}); !ok {
+		t.Error("expected output_config in Anthropic request")
+	}
+	sysBlocks, ok := parsed["system"].([]interface{})
+	if !ok || len(sysBlocks) == 0 {
+		t.Fatalf("expected system content blocks with cache_control, got %T", parsed["system"])
+	}
+	blk := sysBlocks[0].(map[string]interface{})
+	if _, ok := blk["cache_control"].(map[string]interface{}); !ok {
+		t.Error("expected cache_control on system block")
+	}
+}
+
+func TestNormalizeAnthropicJSONSchema_DoesNotMutateInput(t *testing.T) {
+	input := map[string]interface{}{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"properties": map[string]interface{}{
+			"child": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"x": map[string]interface{}{"type": "string"},
+				},
+			},
+		},
+	}
+
+	got := normalizeAnthropicJSONSchema(input)
+
+	if _, exists := input["$schema"]; !exists {
+		t.Error("input map mutated: $schema removed")
+	}
+	if _, exists := input["additionalProperties"]; exists {
+		t.Error("input map mutated: additionalProperties added")
+	}
+	childIn := input["properties"].(map[string]interface{})["child"].(map[string]interface{})
+	if _, exists := childIn["additionalProperties"]; exists {
+		t.Error("nested input map mutated: additionalProperties added")
+	}
+
+	if got["additionalProperties"] != false {
+		t.Errorf("got.additionalProperties = %v, want false", got["additionalProperties"])
+	}
+}

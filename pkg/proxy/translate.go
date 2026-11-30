@@ -242,6 +242,18 @@ func (t *AnthropicFormatTranslator) translateRequestFull(body []byte, mode Cachi
 		}
 	}
 
+	// Translate OpenAI structured outputs (response_format: {type: "json_schema", json_schema: {schema: ...}})
+	// to Anthropic's native output_config.format.
+	if oaiReq.ResponseFormat != nil && oaiReq.ResponseFormat.Type == "json_schema" &&
+		oaiReq.ResponseFormat.JSONSchema != nil && oaiReq.ResponseFormat.JSONSchema.Schema != nil {
+		anthReq.OutputConfig = &anthropicOutputConfig{
+			Format: &anthropicOutputFormat{
+				Type:   "json_schema",
+				Schema: normalizeAnthropicJSONSchema(oaiReq.ResponseFormat.JSONSchema.Schema),
+			},
+		}
+	}
+
 	// Translate messages: system, user, assistant (with tool_calls), tool results.
 	for _, msg := range oaiReq.Messages {
 		switch msg.Role {
@@ -779,13 +791,26 @@ func (r *VertexAIGooglePathRewriter) RewritePathForRequest(origPath, model strin
 // --- OpenAI types ---
 
 type openAIRequest struct {
-	Model       string         `json:"model"`
-	Messages    []openAIReqMsg `json:"messages"`
-	MaxTokens   int            `json:"max_tokens,omitempty"`
-	Temperature *float64       `json:"temperature,omitempty"`
-	TopP        *float64       `json:"top_p,omitempty"`
-	Stream      bool           `json:"stream,omitempty"`
-	Tools       []openAITool   `json:"tools,omitempty"`
+	Model          string                `json:"model"`
+	Messages       []openAIReqMsg        `json:"messages"`
+	MaxTokens      int                   `json:"max_tokens,omitempty"`
+	Temperature    *float64              `json:"temperature,omitempty"`
+	TopP           *float64              `json:"top_p,omitempty"`
+	Stream         bool                  `json:"stream,omitempty"`
+	Tools          []openAITool          `json:"tools,omitempty"`
+	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+}
+
+type openAIResponseFormat struct {
+	Type       string                      `json:"type"`
+	JSONSchema *openAIResponseFormatSchema `json:"json_schema,omitempty"`
+}
+
+type openAIResponseFormatSchema struct {
+	Name        string                 `json:"name,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	Schema      map[string]interface{} `json:"schema,omitempty"`
+	Strict      *bool                  `json:"strict,omitempty"`
 }
 
 type openAITool struct {
@@ -844,14 +869,19 @@ type openAIMessage struct {
 }
 
 type openAIUsage struct {
-	PromptTokens        int64                     `json:"prompt_tokens"`
-	CompletionTokens    int64                     `json:"completion_tokens"`
-	TotalTokens         int64                     `json:"total_tokens"`
-	PromptTokensDetails *openAIPromptTokenDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            int64                         `json:"prompt_tokens"`
+	CompletionTokens        int64                         `json:"completion_tokens"`
+	TotalTokens             int64                         `json:"total_tokens"`
+	PromptTokensDetails     *openAIPromptTokenDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *openAICompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 
 type openAIPromptTokenDetails struct {
 	CachedTokens int64 `json:"cached_tokens"`
+}
+
+type openAICompletionTokenDetails struct {
+	ReasoningTokens int64 `json:"reasoning_tokens"`
 }
 
 type openAIStreamChunk struct {
@@ -877,15 +907,102 @@ type openAIDelta struct {
 // --- Anthropic types ---
 
 type anthropicRequest struct {
-	Model            string             `json:"model,omitempty"`
-	Messages         []anthropicMessage `json:"messages"`
-	System           interface{}        `json:"system,omitempty"` // string or []content_block with cache_control
-	MaxTokens        int                `json:"max_tokens"`
-	Temperature      *float64           `json:"temperature,omitempty"`
-	TopP             *float64           `json:"top_p,omitempty"`
-	Stream           bool               `json:"stream,omitempty"`
-	AnthropicVersion string             `json:"anthropic_version,omitempty"`
-	Tools            []anthropicTool    `json:"tools,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	Messages         []anthropicMessage     `json:"messages"`
+	System           interface{}            `json:"system,omitempty"` // string or []content_block with cache_control
+	MaxTokens        int                    `json:"max_tokens"`
+	Temperature      *float64               `json:"temperature,omitempty"`
+	TopP             *float64               `json:"top_p,omitempty"`
+	Stream           bool                   `json:"stream,omitempty"`
+	AnthropicVersion string                 `json:"anthropic_version,omitempty"`
+	Tools            []anthropicTool        `json:"tools,omitempty"`
+	OutputConfig     *anthropicOutputConfig `json:"output_config,omitempty"`
+}
+
+type anthropicOutputConfig struct {
+	Format *anthropicOutputFormat `json:"format,omitempty"`
+}
+
+type anthropicOutputFormat struct {
+	Type   string                 `json:"type"`
+	Schema map[string]interface{} `json:"schema,omitempty"`
+}
+
+// normalizeAnthropicJSONSchema deep-copies a JSON Schema object and normalizes it
+// for Anthropic structured outputs: strips $schema/$id, sets additionalProperties: false
+// on object schemas when unset, and recurses through nested subschemas.
+func normalizeAnthropicJSONSchema(raw map[string]interface{}) map[string]interface{} {
+	if raw == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(raw))
+	for k, v := range raw {
+		if k == "$schema" || k == "$id" {
+			continue
+		}
+		out[k] = cloneJSONValue(v)
+	}
+
+	isObject := false
+	if t, ok := out["type"].(string); ok && t == "object" {
+		isObject = true
+	} else if _, hasProps := out["properties"]; hasProps {
+		isObject = true
+	}
+	if isObject {
+		if _, exists := out["additionalProperties"]; !exists {
+			out["additionalProperties"] = false
+		}
+	}
+
+	if props, ok := out["properties"].(map[string]interface{}); ok {
+		for k, v := range props {
+			if sub, ok := v.(map[string]interface{}); ok {
+				props[k] = normalizeAnthropicJSONSchema(sub)
+			}
+		}
+	}
+	if items, ok := out["items"].(map[string]interface{}); ok {
+		out["items"] = normalizeAnthropicJSONSchema(items)
+	}
+	for _, comb := range []string{"anyOf", "oneOf", "allOf"} {
+		if arr, ok := out[comb].([]interface{}); ok {
+			for i, v := range arr {
+				if sub, ok := v.(map[string]interface{}); ok {
+					arr[i] = normalizeAnthropicJSONSchema(sub)
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := out[defsKey].(map[string]interface{}); ok {
+			for k, v := range defs {
+				if sub, ok := v.(map[string]interface{}); ok {
+					defs[k] = normalizeAnthropicJSONSchema(sub)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func cloneJSONValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		cp := make(map[string]interface{}, len(val))
+		for k, item := range val {
+			cp[k] = cloneJSONValue(item)
+		}
+		return cp
+	case []interface{}:
+		cp := make([]interface{}, len(val))
+		for i, item := range val {
+			cp[i] = cloneJSONValue(item)
+		}
+		return cp
+	default:
+		return val
+	}
 }
 
 type anthropicTool struct {

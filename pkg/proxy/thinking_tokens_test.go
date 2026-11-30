@@ -218,3 +218,50 @@ func TestSpanCarriesThinkingTokens_GoogleStandardAndStreaming(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractGoogleStreamingMetaField_IgnoresFunctionCallArgsAndReconciles(t *testing.T) {
+	t.Run("complete chunk with functionCall args usageMetadata returns 0", func(t *testing.T) {
+		payload := `{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"usageMetadata":{"thoughtsTokenCount":75,"cachedContentTokenCount":90}}}}]}}]}`
+		if got := extractStreamingThinkingTokens("google", []byte(payload)); got != 0 {
+			t.Errorf("extractStreamingThinkingTokens = %d, want 0", got)
+		}
+		if ct := extractStreamingCacheTokens("google", []byte(payload)); ct.CacheReadTokens != 0 {
+			t.Errorf("CacheReadTokens = %d, want 0", ct.CacheReadTokens)
+		}
+	})
+
+	t.Run("clipped prefix ignores nested functionCall args usageMetadata", func(t *testing.T) {
+		payload := `truncated":1},{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"usageMetadata":{"thoughtsTokenCount":75,"cachedContentTokenCount":90}}}}]}}]`
+		if got := extractStreamingThinkingTokens("google", []byte(payload)); got != 0 {
+			t.Errorf("extractStreamingThinkingTokens = %d, want 0", got)
+		}
+		if ct := extractStreamingCacheTokens("google", []byte(payload)); ct.CacheReadTokens != 0 {
+			t.Errorf("CacheReadTokens = %d, want 0", ct.CacheReadTokens)
+		}
+	})
+
+	t.Run("extractStreamInfo clamps recovered thinking tokens to outputTokens", func(t *testing.T) {
+		p := &Proxy{}
+		head := `truncated":1},{"usageMetadata":{"thoughtsTokenCount":75}},{"usageMetadata":{"candidatesTokenCount":20}}]`
+		res := p.extractStreamInfo(Provider{Name: "google"}, "gemini-2.5-flash", nil, []byte(head), nil, false, true, int64(len(head)), "req-1")
+		if res.outputTokens != 20 {
+			t.Errorf("outputTokens = %d, want 20", res.outputTokens)
+		}
+		if res.thinkingTokens > res.outputTokens {
+			t.Errorf("thinkingTokens (%d) exceeded outputTokens (%d)", res.thinkingTokens, res.outputTokens)
+		}
+	})
+
+	t.Run("extractStreamInfo replaces head thinking tokens when capped tail supplies output without thoughts", func(t *testing.T) {
+		p := &Proxy{}
+		head := "data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":75}}\n\n"
+		tail := "data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":20}}\n\n"
+		res := p.extractStreamInfo(Provider{Name: "google"}, "gemini-2.5-flash", nil, []byte(head), []byte(tail), true, true, 12000000, "req-2")
+		if res.outputTokens != 20 {
+			t.Errorf("outputTokens = %d, want 20", res.outputTokens)
+		}
+		if res.thinkingTokens != 0 {
+			t.Errorf("thinkingTokens = %d, want 0", res.thinkingTokens)
+		}
+	})
+}

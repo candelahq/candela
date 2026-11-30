@@ -2036,3 +2036,136 @@ func TestTranslateRequest_ResponseFormatRejectsUnsafeComposition(t *testing.T) {
 		})
 	}
 }
+
+func TestTranslateRequest_ResponseFormatHardening(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+
+	t.Run("rejects nested $id when $ref is present", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "nested_id",
+					"schema": {
+						"type": "object",
+						"$defs": {"Value": {"type": "string"}},
+						"properties": {
+							"inner": {
+								"$id": "https://example.com/inner",
+								"$defs": {"Value": {"type": "integer"}},
+								"$ref": "#/$defs/Value"
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error when removing nested $id alongside $ref")
+		}
+	})
+
+	t.Run("allows root $id with $ref and nested $id without $ref", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "nested_id_no_ref",
+					"schema": {
+						"$id": "https://example.com/root",
+						"type": "object",
+						"properties": {
+							"inner": {
+								"$id": "https://example.com/inner",
+								"type": "string"
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects allOf branch with unsupported assertion keyword maxProperties", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "max_props",
+					"schema": {
+						"type": "object",
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "maxProperties": 1}
+						]
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error for unsupported maxProperties in allOf branch")
+		}
+	})
+
+	t.Run("narrows nullable object parent type when allOf branch requires object", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "narrow_type",
+					"schema": {
+						"type": ["object", "null"],
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}}}
+						]
+					}
+				}
+			}
+		}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		schema := parsed["output_config"].(map[string]interface{})["format"].(map[string]interface{})["schema"].(map[string]interface{})
+		if schema["type"] != "object" {
+			t.Errorf("schema type = %v, want narrowed \"object\"", schema["type"])
+		}
+	})
+
+	t.Run("rejects closed allOf branch flattened with extra properties", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "closed_branch",
+					"schema": {
+						"type": "object",
+						"properties": {"b": {"type": "string"}},
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": false}
+						]
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error for closed allOf branch flattening with parent property b")
+		}
+	})
+}

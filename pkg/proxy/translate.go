@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -944,10 +945,32 @@ func normalizeAnthropicJSONSchema(raw map[string]interface{}) (map[string]interf
 	if !ok {
 		return nil, nil
 	}
-	if err := normalizeAnthropicJSONSchemaInPlace(cloned); err != nil {
+	hasRefs := schemaContainsRef(cloned)
+	if err := normalizeAnthropicJSONSchemaInPlace(cloned, true, hasRefs); err != nil {
 		return nil, err
 	}
 	return cloned, nil
+}
+
+func schemaContainsRef(v interface{}) bool {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		if _, hasRef := val["$ref"]; hasRef {
+			return true
+		}
+		for _, child := range val {
+			if schemaContainsRef(child) {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, item := range val {
+			if schemaContainsRef(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isJSONSchemaObject(node map[string]interface{}) bool {
@@ -967,15 +990,22 @@ func isJSONSchemaObject(node map[string]interface{}) bool {
 	return hasProps
 }
 
-func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}) error {
+func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot bool, hasRefs bool) error {
 	delete(node, "$schema")
-	delete(node, "$id")
+	if isRoot {
+		delete(node, "$id")
+	} else if _, hasID := node["$id"]; hasID {
+		if hasRefs {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
+		}
+		delete(node, "$id")
+	}
 
 	for _, mapKey := range []string{"properties", "$defs", "definitions"} {
 		if m, ok := node[mapKey].(map[string]interface{}); ok {
 			for k, v := range m {
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub); err != nil {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
 						return err
 					}
 					m[k] = sub
@@ -986,24 +1016,24 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}) error {
 
 	switch items := node["items"].(type) {
 	case map[string]interface{}:
-		if err := normalizeAnthropicJSONSchemaInPlace(items); err != nil {
+		if err := normalizeAnthropicJSONSchemaInPlace(items, false, hasRefs); err != nil {
 			return err
 		}
 	case []interface{}:
 		for _, v := range items {
 			if sub, ok := v.(map[string]interface{}); ok {
-				if err := normalizeAnthropicJSONSchemaInPlace(sub); err != nil {
+				if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
 					return err
 				}
 			}
 		}
 	}
 
-	for _, comb := range []string{"anyOf", "oneOf", "allOf"} {
+	for _, comb := range []string{"anyOf", "oneOf"} {
 		if arr, ok := node[comb].([]interface{}); ok {
 			for _, v := range arr {
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub); err != nil {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
 						return err
 					}
 				}
@@ -1012,14 +1042,25 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}) error {
 	}
 
 	if !isJSONSchemaObject(node) {
+		if arr, ok := node["allOf"].([]interface{}); ok {
+			for _, v := range arr {
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		return nil
 	}
 
+	parentExplicitClosed := false
 	if ap, exists := node["additionalProperties"]; exists {
 		b, ok := ap.(bool)
 		if !ok || b {
 			return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schemas require additionalProperties: false")
 		}
+		parentExplicitClosed = true
 	}
 
 	if _, hasAny := node["anyOf"]; hasAny {
@@ -1029,7 +1070,7 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}) error {
 		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with inline anyOf/oneOf cannot be safely closed with additionalProperties: false")
 	}
 	if rawAllOf, hasAll := node["allOf"]; hasAll {
-		if err := flattenObjectAllOf(node, rawAllOf); err != nil {
+		if err := flattenObjectAllOf(node, rawAllOf, parentExplicitClosed, hasRefs); err != nil {
 			return err
 		}
 	}
@@ -1038,21 +1079,51 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}) error {
 	return nil
 }
 
-var unsafeAllOfBranchKeys = []string{
-	"$ref",
-	"anyOf",
-	"oneOf",
-	"allOf",
-	"not",
-	"if",
-	"then",
-	"else",
-	"patternProperties",
-	"dependentSchemas",
-	"unevaluatedProperties",
+var allowedAllOfBranchKeys = map[string]bool{
+	"type":                 true,
+	"properties":           true,
+	"required":             true,
+	"additionalProperties": true,
+	"title":                true,
+	"description":          true,
+	"$comment":             true,
+	"$schema":              true,
+	"$id":                  true,
 }
 
-func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}) error {
+func parseObjectOrNullableType(raw interface{}) (hasObject, hasNull, ok bool) {
+	switch t := raw.(type) {
+	case string:
+		switch t {
+		case "object":
+			return true, false, true
+		case "null":
+			return false, true, true
+		default:
+			return false, false, false
+		}
+	case []interface{}:
+		for _, member := range t {
+			s, isStr := member.(string)
+			if !isStr {
+				return false, false, false
+			}
+			switch s {
+			case "object":
+				hasObject = true
+			case "null":
+				hasNull = true
+			default:
+				return false, false, false
+			}
+		}
+		return hasObject, hasNull, hasObject || hasNull
+	default:
+		return false, false, false
+	}
+}
+
+func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}, parentExplicitClosed, hasRefs bool) error {
 	branches, ok := rawAllOf.([]interface{})
 	if !ok {
 		return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf must be an array")
@@ -1063,6 +1134,7 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}) error
 	}
 
 	props := make(map[string]interface{})
+	parentPropKeys := make(map[string]struct{})
 	if existing, exists := node["properties"]; exists {
 		existingMap, ok := existing.(map[string]interface{})
 		if !ok {
@@ -1070,7 +1142,21 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}) error
 		}
 		for k, v := range existingMap {
 			props[k] = v
+			parentPropKeys[k] = struct{}{}
 		}
+	}
+
+	effObject := true
+	effNull := true
+	hasTypeConstraint := false
+	if pt, hasType := node["type"]; hasType {
+		pObj, pNull, pOK := parseObjectOrNullableType(pt)
+		if !pOK || !pObj {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema type must be \"object\"")
+		}
+		hasTypeConstraint = true
+		effObject = pObj
+		effNull = pNull
 	}
 
 	var reqList []interface{}
@@ -1079,28 +1165,44 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}) error
 		return err
 	}
 
+	var closedBranchProps []map[string]struct{}
+
 	for _, rawBranch := range branches {
 		branch, ok := rawBranch.(map[string]interface{})
 		if !ok {
 			return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch must be a schema object")
 		}
-		for _, forbidden := range unsafeAllOfBranchKeys {
-			if _, exists := branch[forbidden]; exists {
-				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch contains unsupported keyword %q", forbidden)
+		branchKeys := make([]string, 0, len(branch))
+		for k := range branch {
+			branchKeys = append(branchKeys, k)
+		}
+		sort.Strings(branchKeys)
+		for _, k := range branchKeys {
+			if !allowedAllOfBranchKeys[k] {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch contains unsupported keyword %q", k)
 			}
+		}
+		if _, hasID := branch["$id"]; hasID && hasRefs {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
 		}
 		if branchType, hasType := branch["type"]; hasType {
-			t, ok := branchType.(string)
-			if !ok || t != "object" {
+			bObj, bNull, bOK := parseObjectOrNullableType(branchType)
+			if !bOK || !bObj {
 				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch type must be \"object\"")
 			}
+			hasTypeConstraint = true
+			effObject = effObject && bObj
+			effNull = effNull && bNull
 		}
+		branchClosed := false
 		if ap, exists := branch["additionalProperties"]; exists {
 			b, ok := ap.(bool)
 			if !ok || b {
 				return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schemas require additionalProperties: false")
 			}
+			branchClosed = true
 		}
+		thisBranchProps := make(map[string]struct{})
 		if branchProps, exists := branch["properties"]; exists {
 			pm, ok := branchProps.(map[string]interface{})
 			if !ok {
@@ -1110,11 +1212,46 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}) error
 				if _, conflict := props[k]; conflict {
 					return fmt.Errorf("unsupported response_format json_schema for Anthropic: conflicting property %q in allOf composition", k)
 				}
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+						return err
+					}
+					v = sub
+				}
 				props[k] = v
+				thisBranchProps[k] = struct{}{}
 			}
+		}
+		if branchClosed {
+			closedBranchProps = append(closedBranchProps, thisBranchProps)
 		}
 		if err := appendUniqueRequired(&reqList, reqSeen, branch["required"]); err != nil {
 			return err
+		}
+	}
+
+	if !effObject {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: incompatible object types in allOf composition")
+	}
+	if hasTypeConstraint {
+		if effNull {
+			node["type"] = []interface{}{"object", "null"}
+		} else {
+			node["type"] = "object"
+		}
+	}
+	if parentExplicitClosed {
+		for k := range props {
+			if _, ok := parentPropKeys[k]; !ok {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: parent with additionalProperties: false cannot be flattened with additional branch properties")
+			}
+		}
+	}
+	for _, bProps := range closedBranchProps {
+		for k := range props {
+			if _, ok := bProps[k]; !ok {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch with additionalProperties: false cannot be flattened with additional properties")
+			}
 		}
 	}
 

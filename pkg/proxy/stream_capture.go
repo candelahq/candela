@@ -73,8 +73,8 @@ func (p *Proxy) extractStreamInfo(
 		}
 		if tailOutput > 0 {
 			res.outputTokens = tailOutput
-		}
-		if tailThinking > res.thinkingTokens {
+			res.thinkingTokens = tailThinking
+		} else if tailThinking > res.thinkingTokens {
 			res.thinkingTokens = tailThinking
 		}
 		if tailInput > 0 {
@@ -131,6 +131,11 @@ func (p *Proxy) extractStreamInfo(
 			"stream_capped", streamCapped,
 			"total_bytes_streamed", totalBytesStreamed,
 		)
+	}
+
+	// Enforce documented subset contract: thinking tokens never exceed output tokens.
+	if res.thinkingTokens > res.outputTokens {
+		res.thinkingTokens = res.outputTokens
 	}
 
 	return res

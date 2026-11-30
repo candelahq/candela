@@ -733,8 +733,10 @@ func extractGoogleStreamingCache(data []byte) CacheTokens {
 // Google usageMetadata across SSE, JSON array, NDJSON, and clipped-prefix responses.
 func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 	var val int64
+	structuredOK := false
 	var chunks []map[string]interface{}
 	if sseChunks := extractGoogleSSEChunks(data); len(sseChunks) > 0 {
+		structuredOK = true
 		for _, chunk := range sseChunks {
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
 				if v := toInt64(meta[field]); v > 0 {
@@ -743,6 +745,7 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 			}
 		}
 	} else if err := json.Unmarshal(data, &chunks); err == nil {
+		structuredOK = true
 		for _, chunk := range chunks {
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
 				if v := toInt64(meta[field]); v > 0 {
@@ -751,46 +754,109 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 			}
 		}
 	} else {
-		// Fallback: newline-delimited JSON.
+		// Fallback: newline-delimited JSON or single response object.
 		dec := json.NewDecoder(bytes.NewReader(data))
+		decodedCount := 0
+		clean := true
 		for dec.More() {
 			var chunk map[string]interface{}
 			if err := dec.Decode(&chunk); err != nil {
+				clean = false
 				break
 			}
+			decodedCount++
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
 				if v := toInt64(meta[field]); v > 0 {
 					val = v
 				}
 			}
 		}
-	}
-	if val == 0 {
-		needle := []byte(`"usageMetadata"`)
-		searchEnd := len(data)
-		for searchEnd > 0 {
-			idx := bytes.LastIndex(data[:searchEnd], needle)
-			if idx < 0 {
-				break
+		if clean && decodedCount > 0 {
+			rem := bytes.TrimSpace(data[int(dec.InputOffset()):])
+			if len(rem) == 0 {
+				structuredOK = true
 			}
-			rest := bytes.TrimSpace(data[idx+len(needle):])
-			if bytes.HasPrefix(rest, []byte(":")) {
-				rest = bytes.TrimSpace(rest[1:])
-				if bytes.HasPrefix(rest, []byte("{")) {
-					var meta map[string]interface{}
-					dec := json.NewDecoder(bytes.NewReader(rest))
-					if err := dec.Decode(&meta); err == nil {
-						if v := toInt64(meta[field]); v > 0 {
-							val = v
-							break
-						}
-					}
-				}
-			}
-			searchEnd = idx
 		}
 	}
+	if !structuredOK && val == 0 {
+		val = extractGoogleClippedTopLevelMetaField(data, field)
+	}
 	return val
+}
+
+func extractGoogleClippedTopLevelMetaField(data []byte, field string) int64 {
+	var val int64
+	for i := 0; i < len(data); {
+		if data[i] != '{' {
+			i++
+			continue
+		}
+		// Skip object values following ':' (such as "args": { ... }).
+		j := i - 1
+		for j >= 0 && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
+			j--
+		}
+		if j >= 0 && data[j] == ':' {
+			i++
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(data[i:]))
+		var chunk map[string]interface{}
+		if err := dec.Decode(&chunk); err != nil || chunk == nil {
+			i++
+			continue
+		}
+		consumed := int(dec.InputOffset())
+		if consumed <= 0 {
+			i++
+			continue
+		}
+		if isTopLevelChunkSuffix(data[i+consumed:]) {
+			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
+				}
+			}
+			i += consumed
+			continue
+		}
+		i++
+	}
+	return val
+}
+
+func isTopLevelChunkSuffix(suffix []byte) bool {
+	depth := 0
+	inString := false
+	escaped := false
+	for _, b := range suffix {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractThinkingTokens extracts reasoning/thinking token counts from a

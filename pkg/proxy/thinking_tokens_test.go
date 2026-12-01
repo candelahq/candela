@@ -264,4 +264,24 @@ func TestExtractGoogleStreamingMetaField_IgnoresFunctionCallArgsAndReconciles(t 
 			t.Errorf("thinkingTokens = %d, want 0", res.thinkingTokens)
 		}
 	})
+
+	t.Run("large capped Google JSON array head stays linear", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := 0; i < 2000; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{"candidates":[{"content":{"parts":[{"text":"chunk"}]}}]}`)
+		}
+		b.WriteString(`,{"candidates":[{"content":{"parts":[{"text":"trunc`)
+
+		data := []byte(b.String())
+		if got := extractStreamingThinkingTokens("google", data); got != 0 {
+			t.Errorf("extractStreamingThinkingTokens = %d, want 0", got)
+		}
+		if ct := extractStreamingCacheTokens("google", data); ct.CacheReadTokens != 0 {
+			t.Errorf("CacheReadTokens = %d, want 0", ct.CacheReadTokens)
+		}
+	})
 }

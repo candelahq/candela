@@ -734,7 +734,6 @@ func extractGoogleStreamingCache(data []byte) CacheTokens {
 func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 	var val int64
 	structuredOK := false
-	var chunks []map[string]interface{}
 	if sseChunks := extractGoogleSSEChunks(data); len(sseChunks) > 0 {
 		structuredOK = true
 		for _, chunk := range sseChunks {
@@ -744,12 +743,19 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 				}
 			}
 		}
-	} else if err := json.Unmarshal(data, &chunks); err == nil {
-		structuredOK = true
-		for _, chunk := range chunks {
-			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				if v := toInt64(meta[field]); v > 0 {
-					val = v
+	} else if trimmed := bytes.TrimSpace(data); bytes.HasPrefix(trimmed, []byte("[")) {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if tok, err := dec.Token(); err == nil && tok == json.Delim('[') {
+			structuredOK = true
+			for dec.More() {
+				var chunk map[string]interface{}
+				if err := dec.Decode(&chunk); err != nil {
+					break
+				}
+				if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
+					if v := toInt64(meta[field]); v > 0 {
+						val = v
+					}
 				}
 			}
 		}
@@ -757,11 +763,9 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 		// Fallback: newline-delimited JSON or single response object.
 		dec := json.NewDecoder(bytes.NewReader(data))
 		decodedCount := 0
-		clean := true
 		for dec.More() {
 			var chunk map[string]interface{}
 			if err := dec.Decode(&chunk); err != nil {
-				clean = false
 				break
 			}
 			decodedCount++
@@ -771,11 +775,8 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 				}
 			}
 		}
-		if clean && decodedCount > 0 {
-			rem := bytes.TrimSpace(data[int(dec.InputOffset()):])
-			if len(rem) == 0 {
-				structuredOK = true
-			}
+		if decodedCount > 0 {
+			structuredOK = true
 		}
 	}
 	if !structuredOK && val == 0 {
@@ -818,9 +819,33 @@ func extractGoogleClippedTopLevelMetaField(data []byte, field string) int64 {
 				}
 			}
 			i += consumed
-			continue
+			// Once synchronized at top-level, decode all remaining sibling chunks in O(N).
+			for i < len(data) {
+				for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n' || data[i] == ',') {
+					i++
+				}
+				if i >= len(data) || data[i] == ']' || data[i] != '{' {
+					break
+				}
+				nextDec := json.NewDecoder(bytes.NewReader(data[i:]))
+				var nextChunk map[string]interface{}
+				if err := nextDec.Decode(&nextChunk); err != nil || nextChunk == nil {
+					break
+				}
+				nextConsumed := int(nextDec.InputOffset())
+				if nextConsumed <= 0 {
+					break
+				}
+				if meta, ok := nextChunk["usageMetadata"].(map[string]interface{}); ok {
+					if v := toInt64(meta[field]); v > 0 {
+						val = v
+					}
+				}
+				i += nextConsumed
+			}
+			break
 		}
-		i++
+		i += consumed
 	}
 	return val
 }

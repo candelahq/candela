@@ -245,8 +245,10 @@ func (t *AnthropicFormatTranslator) translateRequestFull(body []byte, mode Cachi
 
 	// Translate OpenAI structured outputs (response_format: {type: "json_schema", json_schema: {schema: ...}})
 	// to Anthropic's native output_config.format.
-	if oaiReq.ResponseFormat != nil && oaiReq.ResponseFormat.Type == "json_schema" &&
-		oaiReq.ResponseFormat.JSONSchema != nil && oaiReq.ResponseFormat.JSONSchema.Schema != nil {
+	if oaiReq.ResponseFormat != nil && oaiReq.ResponseFormat.Type == "json_schema" {
+		if oaiReq.ResponseFormat.JSONSchema == nil || oaiReq.ResponseFormat.JSONSchema.Schema == nil {
+			return nil, "", fmt.Errorf("unsupported response_format json_schema for Anthropic: schema is required")
+		}
 		schema, err := normalizeAnthropicJSONSchema(oaiReq.ResponseFormat.JSONSchema.Schema)
 		if err != nil {
 			return nil, "", err
@@ -930,7 +932,7 @@ type anthropicOutputConfig struct {
 
 type anthropicOutputFormat struct {
 	Type   string                 `json:"type"`
-	Schema map[string]interface{} `json:"schema,omitempty"`
+	Schema map[string]interface{} `json:"schema"`
 }
 
 // normalizeAnthropicJSONSchema deep-copies a JSON Schema object once and normalizes
@@ -945,32 +947,95 @@ func normalizeAnthropicJSONSchema(raw map[string]interface{}) (map[string]interf
 	if !ok {
 		return nil, nil
 	}
-	hasRefs := schemaContainsRef(cloned)
-	if err := normalizeAnthropicJSONSchemaInPlace(cloned, true, hasRefs); err != nil {
+
+	rootID, _ := cloned["$id"].(string)
+	if rootID != "" {
+		if err := visitSchemaRefs(cloned, func(holder map[string]interface{}, ref string) error {
+			switch {
+			case ref == rootID:
+				holder["$ref"] = "#"
+			case strings.HasPrefix(ref, rootID+"#"):
+				holder["$ref"] = strings.TrimPrefix(ref, rootID)
+			case !strings.HasPrefix(ref, "#"):
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: root $id cannot be safely removed when non-local $ref %q is present", ref)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	var allRefs []string
+	_ = visitSchemaRefs(cloned, func(_ map[string]interface{}, ref string) error {
+		allRefs = append(allRefs, ref)
+		return nil
+	})
+
+	if err := normalizeAnthropicJSONSchemaInPlace(cloned, "#", true, allRefs); err != nil {
 		return nil, err
 	}
 	return cloned, nil
 }
 
-func schemaContainsRef(v interface{}) bool {
-	switch val := v.(type) {
-	case map[string]interface{}:
-		if _, hasRef := val["$ref"]; hasRef {
-			return true
+func visitSchemaRefs(node map[string]interface{}, fn func(holder map[string]interface{}, ref string) error) error {
+	if node == nil {
+		return nil
+	}
+	if ref, ok := node["$ref"].(string); ok && ref != "" {
+		if err := fn(node, ref); err != nil {
+			return err
 		}
-		for _, child := range val {
-			if schemaContainsRef(child) {
-				return true
-			}
-		}
-	case []interface{}:
-		for _, item := range val {
-			if schemaContainsRef(item) {
-				return true
+	}
+
+	for _, mapKey := range []string{"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"} {
+		if m, ok := node[mapKey].(map[string]interface{}); ok {
+			for _, v := range m {
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := visitSchemaRefs(sub, fn); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
-	return false
+
+	for _, key := range []string{
+		"additionalProperties",
+		"items",
+		"prefixItems",
+		"contains",
+		"not",
+		"if",
+		"then",
+		"else",
+		"propertyNames",
+		"unevaluatedProperties",
+		"unevaluatedItems",
+		"anyOf",
+		"oneOf",
+		"allOf",
+	} {
+		switch val := node[key].(type) {
+		case map[string]interface{}:
+			if err := visitSchemaRefs(val, fn); err != nil {
+				return err
+			}
+		case []interface{}:
+			for _, item := range val {
+				if sub, ok := item.(map[string]interface{}); ok {
+					if err := visitSchemaRefs(sub, fn); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func jsonPointerEscape(s string) string {
+	s = strings.ReplaceAll(s, "~", "~0")
+	return strings.ReplaceAll(s, "/", "~1")
 }
 
 func isJSONSchemaObject(node map[string]interface{}) bool {
@@ -990,12 +1055,25 @@ func isJSONSchemaObject(node map[string]interface{}) bool {
 	return hasProps
 }
 
-func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot bool, hasRefs bool) error {
+func allOfHasObjectBranch(rawAllOf interface{}) bool {
+	branches, ok := rawAllOf.([]interface{})
+	if !ok {
+		return false
+	}
+	for _, b := range branches {
+		if sub, ok := b.(map[string]interface{}); ok && isJSONSchemaObject(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, pointer string, isRoot bool, allRefs []string) error {
 	delete(node, "$schema")
 	if isRoot {
 		delete(node, "$id")
 	} else if _, hasID := node["$id"]; hasID {
-		if hasRefs {
+		if len(allRefs) > 0 {
 			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
 		}
 		delete(node, "$id")
@@ -1005,7 +1083,8 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot boo
 		if m, ok := node[mapKey].(map[string]interface{}); ok {
 			for k, v := range m {
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+					subPtr := fmt.Sprintf("%s/%s/%s", pointer, jsonPointerEscape(mapKey), jsonPointerEscape(k))
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, subPtr, false, allRefs); err != nil {
 						return err
 					}
 					m[k] = sub
@@ -1016,13 +1095,13 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot boo
 
 	switch items := node["items"].(type) {
 	case map[string]interface{}:
-		if err := normalizeAnthropicJSONSchemaInPlace(items, false, hasRefs); err != nil {
+		if err := normalizeAnthropicJSONSchemaInPlace(items, pointer+"/items", false, allRefs); err != nil {
 			return err
 		}
 	case []interface{}:
-		for _, v := range items {
+		for i, v := range items {
 			if sub, ok := v.(map[string]interface{}); ok {
-				if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+				if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/items/%d", pointer, i), false, allRefs); err != nil {
 					return err
 				}
 			}
@@ -1031,9 +1110,9 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot boo
 
 	for _, comb := range []string{"anyOf", "oneOf"} {
 		if arr, ok := node[comb].([]interface{}); ok {
-			for _, v := range arr {
+			for i, v := range arr {
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/%s/%d", pointer, comb, i), false, allRefs); err != nil {
 						return err
 					}
 				}
@@ -1041,11 +1120,12 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot boo
 		}
 	}
 
-	if !isJSONSchemaObject(node) {
-		if arr, ok := node["allOf"].([]interface{}); ok {
-			for _, v := range arr {
+	rawAllOf, hasAll := node["allOf"]
+	if !isJSONSchemaObject(node) && (!hasAll || !allOfHasObjectBranch(rawAllOf)) {
+		if arr, ok := rawAllOf.([]interface{}); ok {
+			for i, v := range arr {
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/allOf/%d", pointer, i), false, allRefs); err != nil {
 						return err
 					}
 				}
@@ -1069,8 +1149,8 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, isRoot boo
 	if _, hasOne := node["oneOf"]; hasOne {
 		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with inline anyOf/oneOf cannot be safely closed with additionalProperties: false")
 	}
-	if rawAllOf, hasAll := node["allOf"]; hasAll {
-		if err := flattenObjectAllOf(node, rawAllOf, parentExplicitClosed, hasRefs); err != nil {
+	if hasAll {
+		if err := flattenObjectAllOf(node, pointer, rawAllOf, parentExplicitClosed, allRefs); err != nil {
 			return err
 		}
 	}
@@ -1123,7 +1203,14 @@ func parseObjectOrNullableType(raw interface{}) (hasObject, hasNull, ok bool) {
 	}
 }
 
-func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}, parentExplicitClosed, hasRefs bool) error {
+func flattenObjectAllOf(node map[string]interface{}, pointer string, rawAllOf interface{}, parentExplicitClosed bool, allRefs []string) error {
+	allOfPrefix := pointer + "/allOf"
+	for _, ref := range allRefs {
+		if ref == allOfPrefix || strings.HasPrefix(ref, allOfPrefix+"/") {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: cannot flatten allOf referenced by $ref %q", ref)
+		}
+	}
+
 	branches, ok := rawAllOf.([]interface{})
 	if !ok {
 		return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf must be an array")
@@ -1182,7 +1269,7 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}, paren
 				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch contains unsupported keyword %q", k)
 			}
 		}
-		if _, hasID := branch["$id"]; hasID && hasRefs {
+		if _, hasID := branch["$id"]; hasID && len(allRefs) > 0 {
 			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
 		}
 		if branchType, hasType := branch["type"]; hasType {
@@ -1213,7 +1300,8 @@ func flattenObjectAllOf(node map[string]interface{}, rawAllOf interface{}, paren
 					return fmt.Errorf("unsupported response_format json_schema for Anthropic: conflicting property %q in allOf composition", k)
 				}
 				if sub, ok := v.(map[string]interface{}); ok {
-					if err := normalizeAnthropicJSONSchemaInPlace(sub, false, hasRefs); err != nil {
+					subPtr := fmt.Sprintf("%s/properties/%s", pointer, jsonPointerEscape(k))
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, subPtr, false, allRefs); err != nil {
 						return err
 					}
 					v = sub

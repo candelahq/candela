@@ -781,8 +781,10 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 			structuredOK = true
 		}
 	}
-	if !structuredOK && val == 0 {
-		val = extractGoogleClippedTopLevelMetaField(data, field)
+	if !structuredOK {
+		if recovered := extractGoogleClippedTopLevelMetaField(data, field); recovered > 0 {
+			val = recovered
+		}
 	}
 	return val
 }

@@ -110,6 +110,8 @@ func (s *Store) migrate() error {
 		// Migration: add the true prompt size and what the cache tokens cost.
 		`ALTER TABLE spans ADD COLUMN IF NOT EXISTS gen_ai_prompt_tokens BIGINT DEFAULT 0`,
 		`ALTER TABLE spans ADD COLUMN IF NOT EXISTS gen_ai_cache_cost_usd DOUBLE DEFAULT 0`,
+		// Migration: add reasoning/thinking token count (subset of gen_ai_output_tokens).
+		`ALTER TABLE spans ADD COLUMN IF NOT EXISTS gen_ai_thinking_tokens BIGINT DEFAULT 0`,
 		// Sync Outbox
 		`CREATE TABLE IF NOT EXISTS outbox_spans (
 			span_id VARCHAR,
@@ -207,6 +209,7 @@ func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
 				span.JobID,
 				genAI.CacheReadTokens, genAI.CacheCreationTokens,
 				genAI.PromptTokens, genAI.CacheCostUSD,
+				genAI.ThinkingTokens,
 			); err != nil {
 				return fmt.Errorf("appending span %s: %w", span.SpanID, err)
 			}
@@ -250,7 +253,7 @@ func (s *Store) GetTrace(ctx context.Context, traceID string) (*storage.Trace, e
 			gen_ai_model, gen_ai_provider, gen_ai_input_tokens, gen_ai_output_tokens,
 			gen_ai_total_tokens, gen_ai_cost_usd, gen_ai_temperature, gen_ai_max_tokens,
 			gen_ai_input_content, gen_ai_output_content, attributes, user_id, session_id, tenant_id, job_id,
-			gen_ai_cache_read_tokens, gen_ai_cache_creation_tokens, gen_ai_prompt_tokens, gen_ai_cache_cost_usd
+			gen_ai_cache_read_tokens, gen_ai_cache_creation_tokens, gen_ai_prompt_tokens, gen_ai_cache_cost_usd, gen_ai_thinking_tokens
 		FROM spans WHERE trace_id = ? AND (? = '' OR user_id = ? OR user_id = '') ORDER BY start_time ASC
 	`, traceID, userID, userID)
 	if err != nil {
@@ -522,7 +525,7 @@ func (s *Store) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage.
 			gen_ai_model, gen_ai_provider, gen_ai_input_tokens, gen_ai_output_tokens,
 			gen_ai_total_tokens, gen_ai_cost_usd, gen_ai_temperature, gen_ai_max_tokens,
 			gen_ai_input_content, gen_ai_output_content, attributes, user_id, session_id, tenant_id, job_id,
-			gen_ai_cache_read_tokens, gen_ai_cache_creation_tokens, gen_ai_prompt_tokens, gen_ai_cache_cost_usd
+			gen_ai_cache_read_tokens, gen_ai_cache_creation_tokens, gen_ai_prompt_tokens, gen_ai_cache_cost_usd, gen_ai_thinking_tokens
 		FROM spans
 		WHERE `+where+`
 		ORDER BY start_time DESC, span_id DESC
@@ -572,7 +575,8 @@ func (s *Store) GetUsageSummary(ctx context.Context, q storage.UsageQuery) (*sto
 			COALESCE(SUM(gen_ai_cache_read_tokens), 0)::BIGINT,
 			COALESCE(SUM(gen_ai_cache_creation_tokens), 0)::BIGINT,
 			COALESCE(SUM(gen_ai_prompt_tokens), 0)::BIGINT,
-			COALESCE(SUM(gen_ai_cache_cost_usd), 0)::DOUBLE
+			COALESCE(SUM(gen_ai_cache_cost_usd), 0)::DOUBLE,
+			COALESCE(SUM(gen_ai_thinking_tokens), 0)::BIGINT
 		FROM spans
 		WHERE (? = '' OR project_id = ?) AND start_time >= ? AND start_time <= ?
 			AND (? = '' OR user_id = ?)
@@ -583,6 +587,7 @@ func (s *Store) GetUsageSummary(ctx context.Context, q storage.UsageQuery) (*sto
 		&summary.AvgLatencyMs, &summary.ErrorRate,
 		&summary.TotalCacheReadTokens, &summary.TotalCacheCreationTokens,
 		&summary.TotalPromptTokens, &summary.TotalCacheCostUSD,
+		&summary.TotalThinkingTokens,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("querying usage: %w", err)
@@ -601,7 +606,8 @@ func (s *Store) GetModelBreakdown(ctx context.Context, q storage.UsageQuery) ([]
 			COALESCE(SUM(gen_ai_cache_read_tokens), 0)::BIGINT,
 			COALESCE(SUM(gen_ai_cache_creation_tokens), 0)::BIGINT,
 			COALESCE(SUM(gen_ai_prompt_tokens), 0)::BIGINT,
-			COALESCE(SUM(gen_ai_cache_cost_usd), 0)::DOUBLE
+			COALESCE(SUM(gen_ai_cache_cost_usd), 0)::DOUBLE,
+			COALESCE(SUM(gen_ai_thinking_tokens), 0)::BIGINT
 		FROM spans
 		WHERE (? = '' OR project_id = ?) AND start_time >= ? AND start_time <= ?
 			AND gen_ai_model != ''
@@ -621,7 +627,7 @@ func (s *Store) GetModelBreakdown(ctx context.Context, q storage.UsageQuery) ([]
 		err := rows.Scan(&m.Model, &m.Provider, &m.CallCount,
 			&m.InputTokens, &m.OutputTokens, &m.CostUSD, &m.AvgLatencyMs,
 			&m.CacheReadTokens, &m.CacheCreationTokens,
-			&m.PromptTokens, &m.CacheCostUSD)
+			&m.PromptTokens, &m.CacheCostUSD, &m.ThinkingTokens)
 		if err != nil {
 			return nil, fmt.Errorf("scanning model: %w", err)
 		}
@@ -819,6 +825,7 @@ func scanSpans(rows *sql.Rows) ([]storage.Span, error) {
 			&genAI.CacheCreationTokens,
 			&genAI.PromptTokens,
 			&genAI.CacheCostUSD,
+			&genAI.ThinkingTokens,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scanning span: %w", err)
@@ -835,7 +842,8 @@ func scanSpans(rows *sql.Rows) ([]storage.Span, error) {
 			genAI.InputTokens > 0 || genAI.OutputTokens > 0 ||
 			genAI.TotalTokens > 0 || genAI.CostUSD > 0 ||
 			genAI.CacheReadTokens > 0 || genAI.CacheCreationTokens > 0 ||
-			genAI.PromptTokens > 0 || genAI.CacheCostUSD > 0 {
+			genAI.PromptTokens > 0 || genAI.CacheCostUSD > 0 ||
+			genAI.ThinkingTokens > 0 {
 			span.GenAI = &genAI
 		}
 

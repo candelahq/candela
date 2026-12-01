@@ -130,6 +130,7 @@ func TestIngestSpans_CacheTokensRoundTrip(t *testing.T) {
 	span.GenAI.CacheCreationTokens = 3400
 	span.GenAI.PromptTokens = 20000
 	span.GenAI.CacheCostUSD = 0.00125
+	span.GenAI.ThinkingTokens = 450
 
 	if err := store.IngestSpans(ctx, []storage.Span{span}); err != nil {
 		t.Fatalf("ingest: %v", err)
@@ -158,6 +159,9 @@ func TestIngestSpans_CacheTokensRoundTrip(t *testing.T) {
 	}
 	if got.GenAI.CacheCostUSD != 0.00125 {
 		t.Errorf("GetTrace CacheCostUSD = %g, want 0.00125", got.GenAI.CacheCostUSD)
+	}
+	if got.GenAI.ThinkingTokens != 450 {
+		t.Errorf("GetTrace ThinkingTokens = %d, want 450", got.GenAI.ThinkingTokens)
 	}
 
 	// Read back via SearchSpans

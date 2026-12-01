@@ -84,6 +84,16 @@ fn add_cache_attrs(attrs: &mut BTreeMap<String, String>, cache: &CacheTokens) {
     }
 }
 
+/// Emit thinking/reasoning token count as a span attribute when non-zero.
+fn add_thinking_attr(attrs: &mut BTreeMap<String, String>, thinking_tokens: i64) {
+    if thinking_tokens > 0 {
+        attrs.insert(
+            "gen_ai.usage.thinking_tokens".into(),
+            thinking_tokens.to_string(),
+        );
+    }
+}
+
 /// Everything a streaming span needs that is known before the stream runs.
 struct StreamingSpanInputs {
     provider: String,
@@ -140,6 +150,12 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         }
         if tail_usage.output_tokens > 0 {
             usage.output_tokens = tail_usage.output_tokens;
+            usage.thinking_tokens = tail_usage.thinking_tokens;
+        } else if tail_usage.thinking_tokens > 0 {
+            usage.thinking_tokens = tail_usage.thinking_tokens;
+        }
+        if usage.thinking_tokens > usage.output_tokens {
+            usage.thinking_tokens = usage.output_tokens;
         }
         usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
         head_cache.merge(tail_cache)
@@ -168,6 +184,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         attributes.insert("proxy.ttfb_ms".into(), ttfb.as_millis().to_string());
     }
     add_cache_attrs(&mut attributes, &cache);
+    add_thinking_attr(&mut attributes, usage.thinking_tokens);
 
     let span = Span {
         span_id: new_span_id(),
@@ -192,6 +209,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
                 input_content,
                 cache_read_tokens: cache.cache_read_tokens,
                 cache_creation_tokens: cache.cache_creation_tokens,
+                thinking_tokens: usage.thinking_tokens,
                 ..Default::default()
             })
         },
@@ -209,6 +227,7 @@ fn finish_streaming_span(inputs: StreamingSpanInputs, captured: CapturedStream) 
         provider = %provider,
         input_tokens = usage.input_tokens,
         output_tokens = usage.output_tokens,
+        thinking_tokens = usage.thinking_tokens,
         cache_read_tokens = cache.cache_read_tokens,
         cache_creation_tokens = cache.cache_creation_tokens,
         duration_ms = %captured.elapsed.as_millis(),
@@ -591,6 +610,7 @@ pub async fn proxy_handler(
         attributes.insert("candela.tenant_id".into(), tid.clone());
     }
     add_cache_attrs(&mut attributes, &cache_tokens);
+    add_thinking_attr(&mut attributes, usage.thinking_tokens);
 
     // Determine trace/span IDs from W3C context or generate new ones.
     let (trace_id, parent_span_id) = if let Some(ref ctx) = trace_ctx {
@@ -626,6 +646,7 @@ pub async fn proxy_handler(
                 output_content,
                 cache_read_tokens: cache_tokens.cache_read_tokens,
                 cache_creation_tokens: cache_tokens.cache_creation_tokens,
+                thinking_tokens: usage.thinking_tokens,
                 ..Default::default()
             })
         },
@@ -1306,5 +1327,56 @@ mod tests {
         let (_, usage) = parsers::extract_response_usage("openai", body);
         assert_eq!(usage.input_tokens, 0);
         assert_eq!(usage.output_tokens, 0);
+    }
+
+    struct CaptureSubmitter {
+        spans: std::sync::Mutex<Vec<Span>>,
+    }
+
+    impl SpanSubmitter for CaptureSubmitter {
+        fn submit_batch(&self, spans: Vec<Span>) {
+            self.spans.lock().unwrap().extend(spans);
+        }
+    }
+
+    #[test]
+    fn finish_streaming_span_pairs_tail_thinking_with_output() {
+        let submitter = Arc::new(CaptureSubmitter {
+            spans: std::sync::Mutex::new(Vec::new()),
+        });
+        let inputs = StreamingSpanInputs {
+            provider: "google".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            input_content: "hi".to_string(),
+            status: SpanStatus::Ok,
+            status_message: None,
+            start_time: Utc::now(),
+            trace_id: "trace-1".to_string(),
+            parent_span_id: None,
+            attributes: BTreeMap::new(),
+            project_id: "proj".to_string(),
+            environment: None,
+            service_name: None,
+            user_id: None,
+            session_id: None,
+            tenant_id: None,
+            job_id: None,
+            submitter: submitter.clone(),
+        };
+        let captured = CapturedStream {
+            head: b"data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":75}}\n\n".to_vec(),
+            tail: b"data: {\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":20}}\n\n".to_vec(),
+            capped: true,
+            completed: true,
+            total_bytes: 120,
+            elapsed: std::time::Duration::from_millis(10),
+            ttfb: None,
+        };
+        finish_streaming_span(inputs, captured);
+        let spans = submitter.spans.lock().unwrap();
+        assert_eq!(spans.len(), 1);
+        let gen_ai = spans[0].gen_ai.as_ref().unwrap();
+        assert_eq!(gen_ai.output_tokens, 20);
+        assert_eq!(gen_ai.thinking_tokens, 0);
     }
 }

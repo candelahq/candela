@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -239,6 +240,24 @@ func (t *AnthropicFormatTranslator) translateRequestFull(body []byte, mode Cachi
 				}
 				anthReq.Tools = append(anthReq.Tools, anthTool)
 			}
+		}
+	}
+
+	// Translate OpenAI structured outputs (response_format: {type: "json_schema", json_schema: {schema: ...}})
+	// to Anthropic's native output_config.format.
+	if oaiReq.ResponseFormat != nil && oaiReq.ResponseFormat.Type == "json_schema" {
+		if oaiReq.ResponseFormat.JSONSchema == nil || oaiReq.ResponseFormat.JSONSchema.Schema == nil {
+			return nil, "", fmt.Errorf("unsupported response_format json_schema for Anthropic: schema is required")
+		}
+		schema, err := normalizeAnthropicJSONSchema(oaiReq.ResponseFormat.JSONSchema.Schema)
+		if err != nil {
+			return nil, "", err
+		}
+		anthReq.OutputConfig = &anthropicOutputConfig{
+			Format: &anthropicOutputFormat{
+				Type:   "json_schema",
+				Schema: schema,
+			},
 		}
 	}
 
@@ -779,13 +798,26 @@ func (r *VertexAIGooglePathRewriter) RewritePathForRequest(origPath, model strin
 // --- OpenAI types ---
 
 type openAIRequest struct {
-	Model       string         `json:"model"`
-	Messages    []openAIReqMsg `json:"messages"`
-	MaxTokens   int            `json:"max_tokens,omitempty"`
-	Temperature *float64       `json:"temperature,omitempty"`
-	TopP        *float64       `json:"top_p,omitempty"`
-	Stream      bool           `json:"stream,omitempty"`
-	Tools       []openAITool   `json:"tools,omitempty"`
+	Model          string                `json:"model"`
+	Messages       []openAIReqMsg        `json:"messages"`
+	MaxTokens      int                   `json:"max_tokens,omitempty"`
+	Temperature    *float64              `json:"temperature,omitempty"`
+	TopP           *float64              `json:"top_p,omitempty"`
+	Stream         bool                  `json:"stream,omitempty"`
+	Tools          []openAITool          `json:"tools,omitempty"`
+	ResponseFormat *openAIResponseFormat `json:"response_format,omitempty"`
+}
+
+type openAIResponseFormat struct {
+	Type       string                      `json:"type"`
+	JSONSchema *openAIResponseFormatSchema `json:"json_schema,omitempty"`
+}
+
+type openAIResponseFormatSchema struct {
+	Name        string                 `json:"name,omitempty"`
+	Description string                 `json:"description,omitempty"`
+	Schema      map[string]interface{} `json:"schema,omitempty"`
+	Strict      *bool                  `json:"strict,omitempty"`
 }
 
 type openAITool struct {
@@ -844,14 +876,19 @@ type openAIMessage struct {
 }
 
 type openAIUsage struct {
-	PromptTokens        int64                     `json:"prompt_tokens"`
-	CompletionTokens    int64                     `json:"completion_tokens"`
-	TotalTokens         int64                     `json:"total_tokens"`
-	PromptTokensDetails *openAIPromptTokenDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            int64                         `json:"prompt_tokens"`
+	CompletionTokens        int64                         `json:"completion_tokens"`
+	TotalTokens             int64                         `json:"total_tokens"`
+	PromptTokensDetails     *openAIPromptTokenDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *openAICompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 
 type openAIPromptTokenDetails struct {
 	CachedTokens int64 `json:"cached_tokens"`
+}
+
+type openAICompletionTokenDetails struct {
+	ReasoningTokens int64 `json:"reasoning_tokens"`
 }
 
 type openAIStreamChunk struct {
@@ -877,15 +914,486 @@ type openAIDelta struct {
 // --- Anthropic types ---
 
 type anthropicRequest struct {
-	Model            string             `json:"model,omitempty"`
-	Messages         []anthropicMessage `json:"messages"`
-	System           interface{}        `json:"system,omitempty"` // string or []content_block with cache_control
-	MaxTokens        int                `json:"max_tokens"`
-	Temperature      *float64           `json:"temperature,omitempty"`
-	TopP             *float64           `json:"top_p,omitempty"`
-	Stream           bool               `json:"stream,omitempty"`
-	AnthropicVersion string             `json:"anthropic_version,omitempty"`
-	Tools            []anthropicTool    `json:"tools,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	Messages         []anthropicMessage     `json:"messages"`
+	System           interface{}            `json:"system,omitempty"` // string or []content_block with cache_control
+	MaxTokens        int                    `json:"max_tokens"`
+	Temperature      *float64               `json:"temperature,omitempty"`
+	TopP             *float64               `json:"top_p,omitempty"`
+	Stream           bool                   `json:"stream,omitempty"`
+	AnthropicVersion string                 `json:"anthropic_version,omitempty"`
+	Tools            []anthropicTool        `json:"tools,omitempty"`
+	OutputConfig     *anthropicOutputConfig `json:"output_config,omitempty"`
+}
+
+type anthropicOutputConfig struct {
+	Format *anthropicOutputFormat `json:"format,omitempty"`
+}
+
+type anthropicOutputFormat struct {
+	Type   string                 `json:"type"`
+	Schema map[string]interface{} `json:"schema"`
+}
+
+// normalizeAnthropicJSONSchema deep-copies a JSON Schema object once and normalizes
+// it in place for Anthropic structured outputs: strips $schema/$id, flattens safe
+// allOf object compositions, rejects incompatible openness/compositions, and sets
+// additionalProperties: false on object schemas.
+func normalizeAnthropicJSONSchema(raw map[string]interface{}) (map[string]interface{}, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	cloned, ok := cloneJSONValue(raw).(map[string]interface{})
+	if !ok {
+		return nil, nil
+	}
+
+	rootID, _ := cloned["$id"].(string)
+	if rootID != "" {
+		if err := visitSchemaRefs(cloned, func(holder map[string]interface{}, ref string) error {
+			switch {
+			case ref == rootID:
+				holder["$ref"] = "#"
+			case strings.HasPrefix(ref, rootID+"#"):
+				holder["$ref"] = strings.TrimPrefix(ref, rootID)
+			case !strings.HasPrefix(ref, "#"):
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: root $id cannot be safely removed when non-local $ref %q is present", ref)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	var allRefs []string
+	_ = visitSchemaRefs(cloned, func(_ map[string]interface{}, ref string) error {
+		allRefs = append(allRefs, ref)
+		return nil
+	})
+
+	if err := normalizeAnthropicJSONSchemaInPlace(cloned, "#", true, allRefs); err != nil {
+		return nil, err
+	}
+	return cloned, nil
+}
+
+func visitSchemaRefs(node map[string]interface{}, fn func(holder map[string]interface{}, ref string) error) error {
+	if node == nil {
+		return nil
+	}
+	if ref, ok := node["$ref"].(string); ok && ref != "" {
+		if err := fn(node, ref); err != nil {
+			return err
+		}
+	}
+
+	for _, mapKey := range []string{"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"} {
+		if m, ok := node[mapKey].(map[string]interface{}); ok {
+			for _, v := range m {
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := visitSchemaRefs(sub, fn); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	for _, key := range []string{
+		"additionalProperties",
+		"items",
+		"prefixItems",
+		"contains",
+		"not",
+		"if",
+		"then",
+		"else",
+		"propertyNames",
+		"unevaluatedProperties",
+		"unevaluatedItems",
+		"anyOf",
+		"oneOf",
+		"allOf",
+	} {
+		switch val := node[key].(type) {
+		case map[string]interface{}:
+			if err := visitSchemaRefs(val, fn); err != nil {
+				return err
+			}
+		case []interface{}:
+			for _, item := range val {
+				if sub, ok := item.(map[string]interface{}); ok {
+					if err := visitSchemaRefs(sub, fn); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func jsonPointerEscape(s string) string {
+	s = strings.ReplaceAll(s, "~", "~0")
+	return strings.ReplaceAll(s, "/", "~1")
+}
+
+func isJSONSchemaObject(node map[string]interface{}) bool {
+	switch t := node["type"].(type) {
+	case string:
+		if t == "object" {
+			return true
+		}
+	case []interface{}:
+		for _, member := range t {
+			if s, ok := member.(string); ok && s == "object" {
+				return true
+			}
+		}
+	}
+	_, hasProps := node["properties"]
+	return hasProps
+}
+
+func allOfHasObjectBranch(rawAllOf interface{}) bool {
+	branches, ok := rawAllOf.([]interface{})
+	if !ok {
+		return false
+	}
+	for _, b := range branches {
+		if sub, ok := b.(map[string]interface{}); ok && isJSONSchemaObject(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, pointer string, isRoot bool, allRefs []string) error {
+	delete(node, "$schema")
+	if isRoot {
+		delete(node, "$id")
+	} else if _, hasID := node["$id"]; hasID {
+		if len(allRefs) > 0 {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
+		}
+		delete(node, "$id")
+	}
+
+	for _, mapKey := range []string{"properties", "$defs", "definitions"} {
+		if m, ok := node[mapKey].(map[string]interface{}); ok {
+			for k, v := range m {
+				if sub, ok := v.(map[string]interface{}); ok {
+					subPtr := fmt.Sprintf("%s/%s/%s", pointer, jsonPointerEscape(mapKey), jsonPointerEscape(k))
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, subPtr, false, allRefs); err != nil {
+						return err
+					}
+					m[k] = sub
+				}
+			}
+		}
+	}
+
+	switch items := node["items"].(type) {
+	case map[string]interface{}:
+		if err := normalizeAnthropicJSONSchemaInPlace(items, pointer+"/items", false, allRefs); err != nil {
+			return err
+		}
+	case []interface{}:
+		for i, v := range items {
+			if sub, ok := v.(map[string]interface{}); ok {
+				if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/items/%d", pointer, i), false, allRefs); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	for _, comb := range []string{"anyOf", "oneOf"} {
+		if arr, ok := node[comb].([]interface{}); ok {
+			for i, v := range arr {
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/%s/%d", pointer, comb, i), false, allRefs); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	rawAllOf, hasAll := node["allOf"]
+	if !isJSONSchemaObject(node) && (!hasAll || !allOfHasObjectBranch(rawAllOf)) {
+		if arr, ok := rawAllOf.([]interface{}); ok {
+			for i, v := range arr {
+				if sub, ok := v.(map[string]interface{}); ok {
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, fmt.Sprintf("%s/allOf/%d", pointer, i), false, allRefs); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	parentExplicitClosed := false
+	if ap, exists := node["additionalProperties"]; exists {
+		b, ok := ap.(bool)
+		if !ok || b {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schemas require additionalProperties: false")
+		}
+		parentExplicitClosed = true
+	}
+
+	if _, hasAny := node["anyOf"]; hasAny {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with inline anyOf/oneOf cannot be safely closed with additionalProperties: false")
+	}
+	if _, hasOne := node["oneOf"]; hasOne {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with inline anyOf/oneOf cannot be safely closed with additionalProperties: false")
+	}
+	if _, hasRef := node["$ref"]; hasRef {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with sibling $ref cannot be safely closed with additionalProperties: false")
+	}
+	if hasAll {
+		if err := flattenObjectAllOf(node, pointer, rawAllOf, parentExplicitClosed, allRefs); err != nil {
+			return err
+		}
+	}
+
+	node["additionalProperties"] = false
+	return nil
+}
+
+var allowedAllOfBranchKeys = map[string]bool{
+	"type":                 true,
+	"properties":           true,
+	"required":             true,
+	"additionalProperties": true,
+	"title":                true,
+	"description":          true,
+	"$comment":             true,
+	"$schema":              true,
+	"$id":                  true,
+}
+
+func parseObjectOrNullableType(raw interface{}) (hasObject, hasNull, ok bool) {
+	switch t := raw.(type) {
+	case string:
+		switch t {
+		case "object":
+			return true, false, true
+		case "null":
+			return false, true, true
+		default:
+			return false, false, false
+		}
+	case []interface{}:
+		for _, member := range t {
+			s, isStr := member.(string)
+			if !isStr {
+				return false, false, false
+			}
+			switch s {
+			case "object":
+				hasObject = true
+			case "null":
+				hasNull = true
+			default:
+				return false, false, false
+			}
+		}
+		return hasObject, hasNull, hasObject || hasNull
+	default:
+		return false, false, false
+	}
+}
+
+func flattenObjectAllOf(node map[string]interface{}, pointer string, rawAllOf interface{}, parentExplicitClosed bool, allRefs []string) error {
+	allOfPrefix := pointer + "/allOf"
+	for _, ref := range allRefs {
+		if ref == allOfPrefix || strings.HasPrefix(ref, allOfPrefix+"/") {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: cannot flatten allOf referenced by $ref %q", ref)
+		}
+	}
+
+	branches, ok := rawAllOf.([]interface{})
+	if !ok {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf must be an array")
+	}
+	if len(branches) == 0 {
+		delete(node, "allOf")
+		return nil
+	}
+
+	props := make(map[string]interface{})
+	parentPropKeys := make(map[string]struct{})
+	if existing, exists := node["properties"]; exists {
+		existingMap, ok := existing.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: properties must be an object")
+		}
+		for k, v := range existingMap {
+			props[k] = v
+			parentPropKeys[k] = struct{}{}
+		}
+	}
+
+	effObject := true
+	effNull := true
+	hasTypeConstraint := false
+	if pt, hasType := node["type"]; hasType {
+		pObj, pNull, pOK := parseObjectOrNullableType(pt)
+		if !pOK || !pObj {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema type must be \"object\"")
+		}
+		hasTypeConstraint = true
+		effObject = pObj
+		effNull = pNull
+	}
+
+	var reqList []interface{}
+	reqSeen := make(map[string]struct{})
+	if err := appendUniqueRequired(&reqList, reqSeen, node["required"]); err != nil {
+		return err
+	}
+
+	var closedBranchProps []map[string]struct{}
+
+	for _, rawBranch := range branches {
+		branch, ok := rawBranch.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch must be a schema object")
+		}
+		branchKeys := make([]string, 0, len(branch))
+		for k := range branch {
+			branchKeys = append(branchKeys, k)
+		}
+		sort.Strings(branchKeys)
+		for _, k := range branchKeys {
+			if !allowedAllOfBranchKeys[k] {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch contains unsupported keyword %q", k)
+			}
+		}
+		if _, hasID := branch["$id"]; hasID && len(allRefs) > 0 {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: nested $id cannot be safely removed when $ref is present")
+		}
+		if branchType, hasType := branch["type"]; hasType {
+			bObj, bNull, bOK := parseObjectOrNullableType(branchType)
+			if !bOK || !bObj {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch type must be \"object\"")
+			}
+			hasTypeConstraint = true
+			effObject = effObject && bObj
+			effNull = effNull && bNull
+		}
+		branchClosed := false
+		if ap, exists := branch["additionalProperties"]; exists {
+			b, ok := ap.(bool)
+			if !ok || b {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schemas require additionalProperties: false")
+			}
+			branchClosed = true
+		}
+		thisBranchProps := make(map[string]struct{})
+		if branchProps, exists := branch["properties"]; exists {
+			pm, ok := branchProps.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch properties must be an object")
+			}
+			for k, v := range pm {
+				if _, conflict := props[k]; conflict {
+					return fmt.Errorf("unsupported response_format json_schema for Anthropic: conflicting property %q in allOf composition", k)
+				}
+				if sub, ok := v.(map[string]interface{}); ok {
+					subPtr := fmt.Sprintf("%s/properties/%s", pointer, jsonPointerEscape(k))
+					if err := normalizeAnthropicJSONSchemaInPlace(sub, subPtr, false, allRefs); err != nil {
+						return err
+					}
+					v = sub
+				}
+				props[k] = v
+				thisBranchProps[k] = struct{}{}
+			}
+		}
+		if branchClosed {
+			closedBranchProps = append(closedBranchProps, thisBranchProps)
+		}
+		if err := appendUniqueRequired(&reqList, reqSeen, branch["required"]); err != nil {
+			return err
+		}
+	}
+
+	if !effObject {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: incompatible object types in allOf composition")
+	}
+	if hasTypeConstraint {
+		if effNull {
+			node["type"] = []interface{}{"object", "null"}
+		} else {
+			node["type"] = "object"
+		}
+	}
+	if parentExplicitClosed {
+		for k := range props {
+			if _, ok := parentPropKeys[k]; !ok {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: parent with additionalProperties: false cannot be flattened with additional branch properties")
+			}
+		}
+	}
+	for _, bProps := range closedBranchProps {
+		for k := range props {
+			if _, ok := bProps[k]; !ok {
+				return fmt.Errorf("unsupported response_format json_schema for Anthropic: allOf branch with additionalProperties: false cannot be flattened with additional properties")
+			}
+		}
+	}
+
+	if len(props) > 0 {
+		node["properties"] = props
+	}
+	if len(reqList) > 0 {
+		node["required"] = reqList
+	}
+	delete(node, "allOf")
+	return nil
+}
+
+func appendUniqueRequired(dst *[]interface{}, seen map[string]struct{}, rawReq interface{}) error {
+	if rawReq == nil {
+		return nil
+	}
+	arr, ok := rawReq.([]interface{})
+	if !ok {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: required must be an array")
+	}
+	for _, item := range arr {
+		s, ok := item.(string)
+		if !ok {
+			return fmt.Errorf("unsupported response_format json_schema for Anthropic: required entries must be strings")
+		}
+		if _, exists := seen[s]; !exists {
+			seen[s] = struct{}{}
+			*dst = append(*dst, s)
+		}
+	}
+	return nil
+}
+
+func cloneJSONValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		cp := make(map[string]interface{}, len(val))
+		for k, item := range val {
+			cp[k] = cloneJSONValue(item)
+		}
+		return cp
+	case []interface{}:
+		cp := make([]interface{}, len(val))
+		for i, item := range val {
+			cp[i] = cloneJSONValue(item)
+		}
+		return cp
+	default:
+		return val
+	}
 }
 
 type anthropicTool struct {

@@ -1686,3 +1686,718 @@ func assertUsage(t *testing.T, got *openAIUsage, prompt, completion, total int64
 		t.Errorf("cached_tokens = %d, want %d", got.PromptTokensDetails.CachedTokens, *cached)
 	}
 }
+
+// ====================================================================
+// ResponseFormat → OutputConfig Translation Tests
+// ====================================================================
+
+func TestTranslateRequest_ResponseFormatJSONSchema(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	reqBody := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [{"role": "user", "content": "Review this PR"}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "review_result",
+				"strict": true,
+				"schema": {
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"$id": "https://example.com/review.schema.json",
+					"type": "object",
+					"properties": {
+						"summary": {"type": "string"},
+						"nested": {
+							"type": "object",
+							"properties": {
+								"score": {"type": "integer"}
+							}
+						},
+						"findings": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"properties": {
+									"message": {"type": "string"}
+								}
+							}
+						},
+						"nullable_obj": {
+							"type": ["object", "null"],
+							"properties": {
+								"k": {"type": "string"}
+							}
+						},
+						"choice": {
+							"anyOf": [
+								{
+									"type": "object",
+									"properties": {"ok": {"type": "boolean"}}
+								},
+								{"type": "null"}
+							]
+						}
+					},
+					"$defs": {
+						"Meta": {
+							"properties": {"source": {"type": "string"}}
+						}
+					}
+				}
+			}
+		}
+	}`
+
+	out, _, err := translator.TranslateRequest([]byte(reqBody))
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+
+	if _, hasRF := parsed["response_format"]; hasRF {
+		t.Error("Anthropic request must not contain response_format")
+	}
+
+	oc, ok := parsed["output_config"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected output_config map, got %T (%v)", parsed["output_config"], parsed["output_config"])
+	}
+	format, ok := oc["format"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected output_config.format map, got %T", oc["format"])
+	}
+	if format["type"] != "json_schema" {
+		t.Errorf("format.type = %v, want json_schema", format["type"])
+	}
+
+	schema, ok := format["schema"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected schema map, got %T", format["schema"])
+	}
+	if _, exists := schema["$schema"]; exists {
+		t.Error("$schema should be stripped")
+	}
+	if _, exists := schema["$id"]; exists {
+		t.Error("$id should be stripped")
+	}
+	if ap, exists := schema["additionalProperties"]; !exists || ap != false {
+		t.Errorf("root additionalProperties = %v, want false", ap)
+	}
+
+	props := schema["properties"].(map[string]interface{})
+	nested := props["nested"].(map[string]interface{})
+	if ap, exists := nested["additionalProperties"]; !exists || ap != false {
+		t.Errorf("nested additionalProperties = %v, want false", ap)
+	}
+
+	findings := props["findings"].(map[string]interface{})
+	items := findings["items"].(map[string]interface{})
+	if ap, exists := items["additionalProperties"]; !exists || ap != false {
+		t.Errorf("explicit items.additionalProperties = %v, want false", ap)
+	}
+
+	nullableObj := props["nullable_obj"].(map[string]interface{})
+	if ap, exists := nullableObj["additionalProperties"]; !exists || ap != false {
+		t.Errorf("nullable_obj additionalProperties = %v, want false", ap)
+	}
+
+	choice := props["choice"].(map[string]interface{})
+	anyOf := choice["anyOf"].([]interface{})
+	branch0 := anyOf[0].(map[string]interface{})
+	if ap, exists := branch0["additionalProperties"]; !exists || ap != false {
+		t.Errorf("anyOf branch0 additionalProperties = %v, want false", ap)
+	}
+
+	defs := schema["$defs"].(map[string]interface{})
+	meta := defs["Meta"].(map[string]interface{})
+	if ap, exists := meta["additionalProperties"]; !exists || ap != false {
+		t.Errorf("$defs.Meta additionalProperties = %v, want false", ap)
+	}
+}
+
+func TestTranslateRequest_ResponseFormatIgnoredForTextAndJSONObject(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	for _, rfType := range []string{"text", "json_object"} {
+		reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"` + rfType + `"}}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest(%s): %v", rfType, err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if _, exists := parsed["output_config"]; exists {
+			t.Errorf("%s response_format should not set output_config", rfType)
+		}
+	}
+}
+
+func TestTranslateRequest_ResponseFormatWithToolsAndCacheControl(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	reqBody := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [
+			{"role": "system", "content": "You are a reviewer."},
+			{"role": "user", "content": "Inspect"}
+		],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "get_file",
+				"description": "Read a file",
+				"parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+			}
+		}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "out",
+				"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+			}
+		}
+	}`
+
+	out, _, err := translator.TranslateRequestWithModeAndTTL([]byte(reqBody), CachingAuto, CacheTTL5m)
+	if err != nil {
+		t.Fatalf("TranslateRequestWithModeAndTTL: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if _, ok := parsed["tools"].([]interface{}); !ok {
+		t.Error("expected tools in Anthropic request")
+	}
+	if _, ok := parsed["output_config"].(map[string]interface{}); !ok {
+		t.Error("expected output_config in Anthropic request")
+	}
+	sysBlocks, ok := parsed["system"].([]interface{})
+	if !ok || len(sysBlocks) == 0 {
+		t.Fatalf("expected system content blocks with cache_control, got %T", parsed["system"])
+	}
+	blk := sysBlocks[0].(map[string]interface{})
+	if _, ok := blk["cache_control"].(map[string]interface{}); !ok {
+		t.Error("expected cache_control on system block")
+	}
+}
+
+func TestNormalizeAnthropicJSONSchema_DoesNotMutateInput(t *testing.T) {
+	input := map[string]interface{}{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"properties": map[string]interface{}{
+			"child": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"x": map[string]interface{}{"type": "string"},
+				},
+			},
+		},
+	}
+
+	got, err := normalizeAnthropicJSONSchema(input)
+	if err != nil {
+		t.Fatalf("normalizeAnthropicJSONSchema: %v", err)
+	}
+
+	if _, exists := input["$schema"]; !exists {
+		t.Error("input map mutated: $schema removed")
+	}
+	if _, exists := input["additionalProperties"]; exists {
+		t.Error("input map mutated: additionalProperties added")
+	}
+	childIn := input["properties"].(map[string]interface{})["child"].(map[string]interface{})
+	if _, exists := childIn["additionalProperties"]; exists {
+		t.Error("nested input map mutated: additionalProperties added")
+	}
+
+	if got["additionalProperties"] != false {
+		t.Errorf("got.additionalProperties = %v, want false", got["additionalProperties"])
+	}
+}
+
+func TestTranslateRequest_ResponseFormatRejectsOpenAdditionalProperties(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	cases := []struct {
+		name   string
+		schema string
+	}{
+		{
+			name:   "additionalProperties true",
+			schema: `{"type":"object","additionalProperties":true,"properties":{"x":{"type":"string"}}}`,
+		},
+		{
+			name:   "additionalProperties subschema",
+			schema: `{"type":"object","additionalProperties":{"type":"string"},"properties":{"x":{"type":"string"}}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"open","schema":` + tc.schema + `}}}`
+			_, _, err := translator.TranslateRequest([]byte(reqBody))
+			if err == nil {
+				t.Fatal("expected error for unsupported additionalProperties, got nil")
+			}
+			if !strings.Contains(err.Error(), "additionalProperties: false") {
+				t.Errorf("error = %q, want mention of additionalProperties: false", err.Error())
+			}
+		})
+	}
+}
+
+func TestTranslateRequest_ResponseFormatFlattensObjectAllOf(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	reqBody := `{
+		"model": "claude-sonnet-4-20250514",
+		"messages": [{"role": "user", "content": "hi"}],
+		"response_format": {
+			"type": "json_schema",
+			"json_schema": {
+				"name": "composed",
+				"schema": {
+					"type": "object",
+					"allOf": [
+						{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+						{"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+					]
+				}
+			}
+		}
+	}`
+
+	out, _, err := translator.TranslateRequest([]byte(reqBody))
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	schema := parsed["output_config"].(map[string]interface{})["format"].(map[string]interface{})["schema"].(map[string]interface{})
+	if _, exists := schema["allOf"]; exists {
+		t.Error("expected allOf to be flattened and removed")
+	}
+	if ap, exists := schema["additionalProperties"]; !exists || ap != false {
+		t.Errorf("additionalProperties = %v, want false", ap)
+	}
+
+	props := schema["properties"].(map[string]interface{})
+	if _, hasA := props["a"]; !hasA {
+		t.Error("expected flattened property a")
+	}
+	if _, hasB := props["b"]; !hasB {
+		t.Error("expected flattened property b")
+	}
+
+	reqSlice := schema["required"].([]interface{})
+	if len(reqSlice) != 2 || reqSlice[0] != "a" || reqSlice[1] != "b" {
+		t.Errorf("required = %v, want [a b]", reqSlice)
+	}
+}
+
+func TestTranslateRequest_ResponseFormatRejectsUnsafeComposition(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+	cases := []struct {
+		name   string
+		schema string
+	}{
+		{
+			name:   "allOf with $ref",
+			schema: `{"type":"object","allOf":[{"$ref":"#/$defs/Base"}],"$defs":{"Base":{"type":"object","properties":{"a":{"type":"string"}}}}}`,
+		},
+		{
+			name:   "allOf conflicting property keys",
+			schema: `{"type":"object","allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"a":{"type":"integer"}}}]}`,
+		},
+		{
+			name:   "object root with inline oneOf",
+			schema: `{"type":"object","oneOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"string"}}}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"unsafe","schema":` + tc.schema + `}}}`
+			_, _, err := translator.TranslateRequest([]byte(reqBody))
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestTranslateRequest_ResponseFormatHardening(t *testing.T) {
+	translator := &AnthropicFormatTranslator{}
+
+	t.Run("rejects nested $id when $ref is present", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "nested_id",
+					"schema": {
+						"type": "object",
+						"$defs": {"Value": {"type": "string"}},
+						"properties": {
+							"inner": {
+								"$id": "https://example.com/inner",
+								"$defs": {"Value": {"type": "integer"}},
+								"$ref": "#/$defs/Value"
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error when removing nested $id alongside $ref")
+		}
+	})
+
+	t.Run("allows root $id with $ref and nested $id without $ref", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "nested_id_no_ref",
+					"schema": {
+						"$id": "https://example.com/root",
+						"type": "object",
+						"properties": {
+							"inner": {
+								"$id": "https://example.com/inner",
+								"type": "string"
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects allOf branch with unsupported assertion keyword maxProperties", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "max_props",
+					"schema": {
+						"type": "object",
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "maxProperties": 1}
+						]
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error for unsupported maxProperties in allOf branch")
+		}
+	})
+
+	t.Run("narrows nullable object parent type when allOf branch requires object", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "narrow_type",
+					"schema": {
+						"type": ["object", "null"],
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}}}
+						]
+					}
+				}
+			}
+		}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		schema := parsed["output_config"].(map[string]interface{})["format"].(map[string]interface{})["schema"].(map[string]interface{})
+		if schema["type"] != "object" {
+			t.Errorf("schema type = %v, want narrowed \"object\"", schema["type"])
+		}
+	})
+
+	t.Run("rejects closed allOf branch flattened with extra properties", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "closed_branch",
+					"schema": {
+						"type": "object",
+						"properties": {"b": {"type": "string"}},
+						"allOf": [
+							{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": false}
+						]
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error for closed allOf branch flattening with parent property b")
+		}
+	})
+
+	t.Run("rejects json_schema response_format without schema", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rf   string
+		}{
+			{"missing schema", `{"type":"json_schema","json_schema":{"name":"empty"}}`},
+			{"null schema", `{"type":"json_schema","json_schema":{"name":"empty","schema":null}}`},
+			{"missing json_schema", `{"type":"json_schema"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":` + tc.rf + `}`
+				if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("serializes explicit empty schema map", func(t *testing.T) {
+		reqBody := `{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"any_obj","schema":{}}}}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		if !strings.Contains(string(out), `"schema":{}`) {
+			t.Errorf("expected explicit empty schema to serialize as \"schema\":{}, got: %s", out)
+		}
+	})
+
+	t.Run("allows property named $ref alongside sibling schema with unused $id", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "prop_named_ref",
+					"schema": {
+						"type": "object",
+						"properties": {
+							"$ref": {"type": "string"},
+							"label": {"$id": "https://example.com/label", "type": "string"}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err != nil {
+			t.Fatalf("unexpected error when property is named $ref: %v", err)
+		}
+	})
+
+	t.Run("rewrites root $id self-references and rejects non-local $ref", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "root_id_self_ref",
+					"schema": {
+						"$id": "https://example.com/root",
+						"type": "object",
+						"$defs": {"Value": {"type": "string"}},
+						"properties": {
+							"v": {"$ref": "https://example.com/root#/$defs/Value"}
+						}
+					}
+				}
+			}
+		}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		schema := parsed["output_config"].(map[string]interface{})["format"].(map[string]interface{})["schema"].(map[string]interface{})
+		if _, hasID := schema["$id"]; hasID {
+			t.Error("expected root $id to be stripped")
+		}
+		vProp := schema["properties"].(map[string]interface{})["v"].(map[string]interface{})
+		if vProp["$ref"] != "#/$defs/Value" {
+			t.Errorf("rewritten $ref = %v, want #/$defs/Value", vProp["$ref"])
+		}
+
+		badReq := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "external_ref",
+					"schema": {
+						"$id": "https://example.com/root",
+						"type": "object",
+						"properties": {
+							"v": {"$ref": "https://other.example.com/common.json#/$defs/Value"}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(badReq)); err == nil {
+			t.Fatal("expected error for non-local $ref when stripping root $id")
+		}
+	})
+
+	t.Run("flattens allOf object composition omitting parent type and properties", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "typeless_allof",
+					"schema": {
+						"allOf": [
+							{"properties": {"a": {"type": "string"}}, "required": ["a"]},
+							{"properties": {"b": {"type": "integer"}}, "required": ["b"]}
+						]
+					}
+				}
+			}
+		}`
+		out, _, err := translator.TranslateRequest([]byte(reqBody))
+		if err != nil {
+			t.Fatalf("TranslateRequest: %v", err)
+		}
+		var parsed map[string]interface{}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		schema := parsed["output_config"].(map[string]interface{})["format"].(map[string]interface{})["schema"].(map[string]interface{})
+		if _, hasAllOf := schema["allOf"]; hasAllOf {
+			t.Error("expected typeless allOf object composition to be flattened")
+		}
+		if schema["additionalProperties"] != false {
+			t.Errorf("additionalProperties = %v, want false", schema["additionalProperties"])
+		}
+		props := schema["properties"].(map[string]interface{})
+		if _, hasA := props["a"]; !hasA {
+			t.Error("missing property a")
+		}
+		if _, hasB := props["b"]; !hasB {
+			t.Error("missing property b")
+		}
+	})
+
+	t.Run("rejects $ref targeting inside flattened allOf", func(t *testing.T) {
+		reqBody := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "ref_into_allof",
+					"schema": {
+						"type": "object",
+						"properties": {
+							"b": {"$ref": "#/allOf/0/properties/a"}
+						},
+						"allOf": [
+							{"properties": {"a": {"type": "string"}}}
+						]
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(reqBody)); err == nil {
+			t.Fatal("expected error for $ref pointing into flattened allOf")
+		}
+	})
+
+	t.Run("rejects object schema with sibling $ref while keeping pure $ref working", func(t *testing.T) {
+		badReq := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "sibling_ref",
+					"schema": {
+						"type": "object",
+						"$ref": "#/$defs/Record",
+						"$defs": {
+							"Record": {
+								"type": "object",
+								"properties": {"id": {"type": "string"}},
+								"required": ["id"],
+								"additionalProperties": false
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(badReq)); err == nil {
+			t.Fatal("expected error for object schema with sibling $ref")
+		}
+
+		goodReq := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "pure_ref",
+					"schema": {
+						"type": "object",
+						"properties": {
+							"record": {"$ref": "#/$defs/Record"}
+						},
+						"required": ["record"],
+						"$defs": {
+							"Record": {
+								"type": "object",
+								"properties": {"id": {"type": "string"}},
+								"required": ["id"]
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(goodReq)); err != nil {
+			t.Fatalf("unexpected error for pure $ref property: %v", err)
+		}
+	})
+}

@@ -23,6 +23,8 @@ pub struct OpenAIRequest {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub struct AnthropicRequest {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +97,7 @@ mod tests {
             temperature: Some(0.7),
             stream: false,
             tools: vec![],
+            response_format: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let restored: OpenAIRequest = serde_json::from_str(&json).unwrap();
@@ -162,12 +167,14 @@ mod tests {
             temperature: None,
             stream: false,
             tools: vec![],
+            response_format: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         // Optional fields should be absent.
         assert!(!json.contains("max_tokens"));
         assert!(!json.contains("temperature"));
         assert!(!json.contains("tools"));
+        assert!(!json.contains("response_format"));
     }
 
     /// Anthropic request requires max_tokens — verify it's mandatory.
@@ -184,6 +191,7 @@ mod tests {
             system: Some("You are a helpful assistant.".into()),
             stream: true,
             tools: vec![],
+            output_config: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let restored: AnthropicRequest = serde_json::from_str(&json).unwrap();
@@ -204,9 +212,14 @@ mod tests {
             system: None,
             stream: false,
             tools: vec![],
+            output_config: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"), "None system should be omitted");
+        assert!(
+            !json.contains("output_config"),
+            "None output_config should be omitted"
+        );
     }
 
     /// message_delta stream event with usage should parse correctly.
@@ -263,6 +276,7 @@ mod tests {
             temperature: None,
             stream: false,
             tools: vec![],
+            response_format: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let restored: OpenAIRequest = serde_json::from_str(&json).unwrap();
@@ -282,6 +296,7 @@ mod tests {
                 temperature: Some(temp),
                 stream: false,
                 tools: vec![],
+                response_format: None,
             };
             let json = serde_json::to_string(&req).unwrap();
             let restored: OpenAIRequest = serde_json::from_str(&json).unwrap();
@@ -295,5 +310,56 @@ mod tests {
         let json = r#"{"type":"unknown_event","data":{}}"#;
         let result = serde_json::from_str::<AnthropicStreamEvent>(json);
         assert!(result.is_err(), "unknown event types must be rejected");
+    }
+
+    #[test]
+    fn openai_request_response_format_round_trip() {
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "review",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"summary": {"type": "string"}}}
+            }
+        });
+        let req = OpenAIRequest {
+            model: "gpt-4o".into(),
+            messages: vec![],
+            max_tokens: None,
+            temperature: None,
+            stream: false,
+            tools: vec![],
+            response_format: Some(rf.clone()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let restored: OpenAIRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.response_format, Some(rf));
+    }
+
+    #[test]
+    fn anthropic_request_output_config_round_trip() {
+        let cfg = serde_json::json!({
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {"summary": {"type": "string"}}
+                }
+            }
+        });
+        let req = AnthropicRequest {
+            model: "claude-sonnet-4-20250514".into(),
+            messages: vec![],
+            max_tokens: 1024,
+            temperature: None,
+            system: None,
+            stream: false,
+            tools: vec![],
+            output_config: Some(cfg.clone()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let restored: AnthropicRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.output_config, Some(cfg));
     }
 }

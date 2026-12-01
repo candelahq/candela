@@ -2282,6 +2282,7 @@ type spanParams struct {
 	reasoningContent string
 	inputTokens      int64
 	outputTokens     int64
+	thinkingTokens   int64
 	promptTokens     int64       // true prompt size, cache tokens included
 	cacheCostUSD     float64     // USD charged for the cache tokens
 	cacheTokens      CacheTokens // raw prompt cache breakdown
@@ -2527,6 +2528,9 @@ func (p *Proxy) buildSpan(ctx context.Context, params spanParams) {
 	if params.cacheCostUSD > 0 {
 		attrs["gen_ai.usage.cache_cost_usd"] = strconv.FormatFloat(params.cacheCostUSD, 'g', -1, 64)
 	}
+	if params.thinkingTokens > 0 {
+		attrs["gen_ai.usage.thinking_tokens"] = fmt.Sprintf("%d", params.thinkingTokens)
+	}
 
 	// Use caller's trace context if present (W3C Trace Context propagation).
 	// This nests the proxy span under the caller's OTel span.
@@ -2561,6 +2565,7 @@ func (p *Proxy) buildSpan(ctx context.Context, params spanParams) {
 			ReasoningContent:    p.sanitizeSpanContent(params.reasoningContent),
 			CacheReadTokens:     params.cacheTokens.CacheReadTokens,
 			CacheCreationTokens: params.cacheTokens.CacheCreationTokens,
+			ThinkingTokens:      params.thinkingTokens,
 			CacheCostUSD:        params.cacheCostUSD,
 			InputRate:           inputRate,
 			OutputRate:          outputRate,
@@ -2614,6 +2619,7 @@ func (p *Proxy) createSpan(
 ) {
 	model, inputContent := extractRequestInfo(provider.Name, reqBody)
 	outputContent, inputTokens, outputTokens := extractResponseInfo(provider.Name, respBody)
+	thinkingTokens := extractThinkingTokens(provider.Name, respBody)
 	ct := extractCacheTokens(provider.Name, respBody)
 	rawInputTokens := inputTokens
 
@@ -2653,6 +2659,7 @@ func (p *Proxy) createSpan(
 		reasoningContent: reasoningContent,
 		inputTokens:      inputTokens,
 		outputTokens:     outputTokens,
+		thinkingTokens:   thinkingTokens,
 		promptTokens:     promptTokens,
 		cacheCostUSD:     cacheCostUSD,
 		cacheTokens:      ct,
@@ -2696,6 +2703,7 @@ func (p *Proxy) createStreamingSpan(
 	outputContent := streamInfo.content
 	inputTokens := streamInfo.inputTokens
 	outputTokens := streamInfo.outputTokens
+	thinkingTokens := streamInfo.thinkingTokens
 	ct := streamInfo.cacheTokens
 	rawInputTokens := inputTokens
 
@@ -2741,6 +2749,7 @@ func (p *Proxy) createStreamingSpan(
 		reasoningContent: reasoningContent,
 		inputTokens:      inputTokens,
 		outputTokens:     outputTokens,
+		thinkingTokens:   thinkingTokens,
 		promptTokens:     promptTokens,
 		cacheCostUSD:     cacheCostUSD,
 		cacheTokens:      ct,

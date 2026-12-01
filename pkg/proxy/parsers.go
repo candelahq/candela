@@ -724,50 +724,226 @@ func extractOpenAIStreamingCache(data []byte) CacheTokens {
 }
 
 func extractGoogleStreamingCache(data []byte) CacheTokens {
-	var ct CacheTokens
-	// Google streaming returns SSE (?alt=sse), JSON array, or newline-delimited JSON.
-	// The last chunk contains usageMetadata.
-	var chunks []map[string]interface{}
+	return CacheTokens{
+		CacheReadTokens: extractGoogleStreamingMetaField(data, "cachedContentTokenCount"),
+	}
+}
+
+// extractGoogleStreamingMetaField extracts the last positive integer field from
+// Google usageMetadata across SSE, JSON array, NDJSON, and clipped-prefix responses.
+func extractGoogleStreamingMetaField(data []byte, field string) int64 {
+	var val int64
+	structuredOK := false
 	if sseChunks := extractGoogleSSEChunks(data); len(sseChunks) > 0 {
+		structuredOK = true
 		for _, chunk := range sseChunks {
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				if v := toInt64(meta["cachedContentTokenCount"]); v > 0 {
-					ct.CacheReadTokens = v
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
 				}
 			}
 		}
-	} else if err := json.Unmarshal(data, &chunks); err == nil {
-		for _, chunk := range chunks {
-			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
+	} else if trimmed := bytes.TrimSpace(data); bytes.HasPrefix(trimmed, []byte("[")) {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if tok, err := dec.Token(); err == nil && tok == json.Delim('[') {
+			structuredOK = true
+			for dec.More() {
+				var chunk map[string]interface{}
+				if err := dec.Decode(&chunk); err != nil {
+					break
+				}
+				if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
+					if v := toInt64(meta[field]); v > 0 {
+						val = v
+					}
+				}
 			}
 		}
 	} else {
-		// Fallback: newline-delimited JSON.
+		// Fallback: newline-delimited JSON or single response object.
 		dec := json.NewDecoder(bytes.NewReader(data))
+		decodedCount := 0
+		clean := true
 		for dec.More() {
 			var chunk map[string]interface{}
 			if err := dec.Decode(&chunk); err != nil {
+				clean = false
 				break
 			}
+			decodedCount++
 			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
-				ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
-			}
-		}
-	}
-	if ct.CacheReadTokens == 0 {
-		if idx := bytes.LastIndex(data, []byte(`"usageMetadata"`)); idx >= 0 {
-			relOpen := bytes.IndexByte(data[idx:], '{')
-			if relOpen >= 0 {
-				var meta map[string]interface{}
-				dec := json.NewDecoder(bytes.NewReader(data[idx+relOpen:]))
-				if err := dec.Decode(&meta); err == nil {
-					ct.CacheReadTokens = toInt64(meta["cachedContentTokenCount"])
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
 				}
 			}
 		}
+		if clean && decodedCount > 0 && len(bytes.TrimSpace(data[int(dec.InputOffset()):])) == 0 {
+			structuredOK = true
+		}
 	}
-	return ct
+	if !structuredOK {
+		if recovered := extractGoogleClippedTopLevelMetaField(data, field); recovered > 0 {
+			val = recovered
+		}
+	}
+	return val
+}
+
+func extractGoogleClippedTopLevelMetaField(data []byte, field string) int64 {
+	var val int64
+	for i := 0; i < len(data); {
+		if data[i] != '{' {
+			i++
+			continue
+		}
+		// Skip object values following ':' (such as "args": { ... }).
+		j := i - 1
+		for j >= 0 && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
+			j--
+		}
+		if j >= 0 && data[j] == ':' {
+			i++
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(data[i:]))
+		var chunk map[string]interface{}
+		if err := dec.Decode(&chunk); err != nil || chunk == nil {
+			i++
+			continue
+		}
+		consumed := int(dec.InputOffset())
+		if consumed <= 0 {
+			i++
+			continue
+		}
+		if isTopLevelChunkSuffix(data[i+consumed:]) {
+			if meta, ok := chunk["usageMetadata"].(map[string]interface{}); ok {
+				if v := toInt64(meta[field]); v > 0 {
+					val = v
+				}
+			}
+			i += consumed
+			// Once synchronized at top-level, decode all remaining sibling chunks in O(N).
+			for i < len(data) {
+				for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n' || data[i] == ',') {
+					i++
+				}
+				if i >= len(data) || data[i] == ']' || data[i] != '{' {
+					break
+				}
+				nextDec := json.NewDecoder(bytes.NewReader(data[i:]))
+				var nextChunk map[string]interface{}
+				if err := nextDec.Decode(&nextChunk); err != nil || nextChunk == nil {
+					break
+				}
+				nextConsumed := int(nextDec.InputOffset())
+				if nextConsumed <= 0 {
+					break
+				}
+				if meta, ok := nextChunk["usageMetadata"].(map[string]interface{}); ok {
+					if v := toInt64(meta[field]); v > 0 {
+						val = v
+					}
+				}
+				i += nextConsumed
+			}
+			break
+		}
+		i += consumed
+	}
+	return val
+}
+
+func isTopLevelChunkSuffix(suffix []byte) bool {
+	depth := 0
+	inString := false
+	escaped := false
+	for _, b := range suffix {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// extractThinkingTokens extracts reasoning/thinking token counts from a
+// standard (non-streaming) JSON response body. The returned count is a subset
+// of outputTokens.
+func extractThinkingTokens(provider string, body []byte) int64 {
+	var resp map[string]interface{}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0
+	}
+
+	switch provider {
+	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+		if usage, ok := resp["usage"].(map[string]interface{}); ok {
+			if details, ok := usage["completion_tokens_details"].(map[string]interface{}); ok {
+				return max(toInt64(details["reasoning_tokens"]), 0)
+			}
+		}
+	case "google", "gemini-vertex":
+		if meta, ok := resp["usageMetadata"].(map[string]interface{}); ok {
+			return max(toInt64(meta["thoughtsTokenCount"]), 0)
+		}
+	}
+	return 0
+}
+
+// extractStreamingThinkingTokens extracts reasoning/thinking token counts from
+// accumulated SSE or JSON stream data.
+func extractStreamingThinkingTokens(provider string, data []byte) int64 {
+	switch provider {
+	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+		var thinking int64
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			payload := strings.TrimPrefix(line, "data: ")
+			if payload == "[DONE]" {
+				continue
+			}
+			var chunk map[string]interface{}
+			if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				continue
+			}
+			if usage, ok := chunk["usage"].(map[string]interface{}); ok {
+				if details, ok := usage["completion_tokens_details"].(map[string]interface{}); ok {
+					if v := toInt64(details["reasoning_tokens"]); v > 0 {
+						thinking = v
+					}
+				}
+			}
+		}
+		return thinking
+	case "google", "gemini-vertex":
+		return extractGoogleStreamingMetaField(data, "thoughtsTokenCount")
+	}
+	return 0
 }
 
 // injectStreamUsageOption ensures "stream_options": {"include_usage": true} is

@@ -89,6 +89,9 @@ pub struct GenAIAttributes {
     /// Number of input tokens written into prompt cache (cache misses that populated the cache).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub cache_creation_tokens: i64,
+    /// Number of reasoning ("thinking") tokens (subset of output_tokens).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub thinking_tokens: i64,
 }
 
 /// A single observability span in the storage layer.

@@ -41,6 +41,7 @@ type spanJSON struct {
 	CacheCreationTokens int64   `json:"cache_creation_tokens,omitempty"`
 	PromptTokens        int64   `json:"prompt_tokens,omitempty"`
 	CacheCostUSD        float64 `json:"cache_cost_usd,omitempty"`
+	ThinkingTokens      int64   `json:"thinking_tokens,omitempty"`
 }
 
 func newTracesHandler(reader storage.SpanReader) http.Handler {
@@ -116,6 +117,7 @@ func (h *tracesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sj.CacheCreationTokens = s.GenAI.CacheCreationTokens
 			sj.PromptTokens = s.GenAI.PromptTokens
 			sj.CacheCostUSD = s.GenAI.CacheCostUSD
+			sj.ThinkingTokens = s.GenAI.ThinkingTokens
 		}
 		spans = append(spans, sj)
 	}

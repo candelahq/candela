@@ -9,13 +9,14 @@ import (
 // streamParseResult encapsulates all metadata extracted from a streaming response,
 // including usage metrics from both head and tail buffers (#525).
 type streamParseResult struct {
-	content      string
-	inputTokens  int64
-	outputTokens int64
-	cacheTokens  CacheTokens
-	model        string
-	isEstimated  bool // true if output tokens were estimated due to missing usage chunk
-	streamStatus storage.SpanStatus
+	content        string
+	inputTokens    int64
+	outputTokens   int64
+	thinkingTokens int64
+	cacheTokens    CacheTokens
+	model          string
+	isEstimated    bool // true if output tokens were estimated due to missing usage chunk
+	streamStatus   storage.SpanStatus
 }
 
 // extractStreamInfo reconciles token usage, model information, and output content
@@ -42,16 +43,18 @@ func (p *Proxy) extractStreamInfo(
 ) streamParseResult {
 	// 1. Parse head buffer (first up to 10MB).
 	headContent, headInput, headOutput := extractStreamingUsage(provider.Name, headData)
+	headThinking := extractStreamingThinkingTokens(provider.Name, headData)
 	headCT := extractStreamingCacheTokens(provider.Name, headData)
 	headModel := extractModelFromStreamingResponse(provider.Name, headData)
 
 	res := streamParseResult{
-		content:      headContent,
-		inputTokens:  headInput,
-		outputTokens: headOutput,
-		cacheTokens:  headCT,
-		model:        headModel,
-		streamStatus: storage.SpanStatusOK,
+		content:        headContent,
+		inputTokens:    headInput,
+		outputTokens:   headOutput,
+		thinkingTokens: headThinking,
+		cacheTokens:    headCT,
+		model:          headModel,
+		streamStatus:   storage.SpanStatusOK,
 	}
 
 	if !streamCompleted {
@@ -61,6 +64,7 @@ func (p *Proxy) extractStreamInfo(
 	// 2. If stream was capped (>10MB) or head buffer is empty, inspect tail buffer for final usage chunks.
 	if (streamCapped || len(headData) == 0) && len(tailData) > 0 {
 		_, tailInput, tailOutput := extractStreamingUsage(provider.Name, tailData)
+		tailThinking := extractStreamingThinkingTokens(provider.Name, tailData)
 		tailCT := extractStreamingCacheTokens(provider.Name, tailData)
 		tailModel := extractModelFromStreamingResponse(provider.Name, tailData)
 
@@ -69,6 +73,9 @@ func (p *Proxy) extractStreamInfo(
 		}
 		if tailOutput > 0 {
 			res.outputTokens = tailOutput
+			res.thinkingTokens = tailThinking
+		} else if tailThinking > res.thinkingTokens {
+			res.thinkingTokens = tailThinking
 		}
 		if tailInput > 0 {
 			res.inputTokens = tailInput
@@ -124,6 +131,11 @@ func (p *Proxy) extractStreamInfo(
 			"stream_capped", streamCapped,
 			"total_bytes_streamed", totalBytesStreamed,
 		)
+	}
+
+	// Enforce documented subset contract: thinking tokens never exceed output tokens.
+	if res.thinkingTokens > res.outputTokens {
+		res.thinkingTokens = res.outputTokens
 	}
 
 	return res

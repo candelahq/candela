@@ -763,9 +763,11 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 		// Fallback: newline-delimited JSON or single response object.
 		dec := json.NewDecoder(bytes.NewReader(data))
 		decodedCount := 0
+		clean := true
 		for dec.More() {
 			var chunk map[string]interface{}
 			if err := dec.Decode(&chunk); err != nil {
+				clean = false
 				break
 			}
 			decodedCount++
@@ -775,7 +777,7 @@ func extractGoogleStreamingMetaField(data []byte, field string) int64 {
 				}
 			}
 		}
-		if decodedCount > 0 {
+		if clean && decodedCount > 0 && len(bytes.TrimSpace(data[int(dec.InputOffset()):])) == 0 {
 			structuredOK = true
 		}
 	}

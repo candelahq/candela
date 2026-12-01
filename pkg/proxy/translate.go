@@ -1149,6 +1149,9 @@ func normalizeAnthropicJSONSchemaInPlace(node map[string]interface{}, pointer st
 	if _, hasOne := node["oneOf"]; hasOne {
 		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with inline anyOf/oneOf cannot be safely closed with additionalProperties: false")
 	}
+	if _, hasRef := node["$ref"]; hasRef {
+		return fmt.Errorf("unsupported response_format json_schema for Anthropic: object schema with sibling $ref cannot be safely closed with additionalProperties: false")
+	}
 	if hasAll {
 		if err := flattenObjectAllOf(node, pointer, rawAllOf, parentExplicitClosed, allRefs); err != nil {
 			return err

@@ -284,4 +284,14 @@ func TestExtractGoogleStreamingMetaField_IgnoresFunctionCallArgsAndReconciles(t 
 			t.Errorf("CacheReadTokens = %d, want 0", ct.CacheReadTokens)
 		}
 	})
+
+	t.Run("clipped tail starting at complete object followed by comma recovers trailing usageMetadata", func(t *testing.T) {
+		tail := `{"candidates":[]},{"usageMetadata":{"candidatesTokenCount":20,"thoughtsTokenCount":75,"cachedContentTokenCount":90}}]`
+		if got := extractStreamingThinkingTokens("google", []byte(tail)); got != 75 {
+			t.Errorf("extractStreamingThinkingTokens = %d, want 75", got)
+		}
+		if ct := extractStreamingCacheTokens("google", []byte(tail)); ct.CacheReadTokens != 90 {
+			t.Errorf("CacheReadTokens = %d, want 90", ct.CacheReadTokens)
+		}
+	})
 }

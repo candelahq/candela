@@ -2344,4 +2344,60 @@ func TestTranslateRequest_ResponseFormatHardening(t *testing.T) {
 			t.Fatal("expected error for $ref pointing into flattened allOf")
 		}
 	})
+
+	t.Run("rejects object schema with sibling $ref while keeping pure $ref working", func(t *testing.T) {
+		badReq := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "sibling_ref",
+					"schema": {
+						"type": "object",
+						"$ref": "#/$defs/Record",
+						"$defs": {
+							"Record": {
+								"type": "object",
+								"properties": {"id": {"type": "string"}},
+								"required": ["id"],
+								"additionalProperties": false
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(badReq)); err == nil {
+			t.Fatal("expected error for object schema with sibling $ref")
+		}
+
+		goodReq := `{
+			"model": "claude-sonnet-4-20250514",
+			"messages": [{"role": "user", "content": "hi"}],
+			"response_format": {
+				"type": "json_schema",
+				"json_schema": {
+					"name": "pure_ref",
+					"schema": {
+						"type": "object",
+						"properties": {
+							"record": {"$ref": "#/$defs/Record"}
+						},
+						"required": ["record"],
+						"$defs": {
+							"Record": {
+								"type": "object",
+								"properties": {"id": {"type": "string"}},
+								"required": ["id"]
+							}
+						}
+					}
+				}
+			}
+		}`
+		if _, _, err := translator.TranslateRequest([]byte(goodReq)); err != nil {
+			t.Fatalf("unexpected error for pure $ref property: %v", err)
+		}
+	})
 }

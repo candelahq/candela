@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -724,3 +726,17 @@ type BudgetAlert = billing.BudgetAlert
 
 // Notifier is a type alias for billing.Notifier.
 type Notifier = billing.Notifier
+
+// RestrictFilePermissions sets owner-only (0600) permissions on a local
+// database file. Local stores hold LLM prompts/responses, API key hashes,
+// and budget data, so they must not be world-readable under the default
+// umask (typically 0644). Best-effort: failures are logged, not fatal.
+// In-memory databases (":memory:", "file::memory:...") are skipped.
+func RestrictFilePermissions(path string) {
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		slog.Warn("failed to restrict database file permissions", "path", path, "error", err)
+	}
+}

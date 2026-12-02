@@ -64,6 +64,9 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("running migrations: %w", err)
 	}
 
+	// Spans contain LLM prompts/responses — restrict to owner-only (#578).
+	storage.RestrictFilePermissions(cfg.Path)
+
 	return s, nil
 }
 

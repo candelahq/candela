@@ -57,6 +57,9 @@ func New(path string) (*Store, error) {
 		return nil, fmt.Errorf("projectdb: migrate: %w", err)
 	}
 
+	// API key hashes must not be world-readable (#578).
+	storage.RestrictFilePermissions(path)
+
 	return &Store{db: db}, nil
 }
 

@@ -2,7 +2,9 @@ package sqlite_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -387,5 +389,25 @@ func TestUserStore_AuditLog(t *testing.T) {
 	}
 	if logs[0].Action != "set_budget" {
 		t.Errorf("unexpected action: %s", logs[0].Action)
+	}
+}
+
+func TestNewUserStoreRestrictsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support POSIX permission bits")
+	}
+	dbPath := filepath.Join(t.TempDir(), "users.db")
+	store, err := sqlite.NewUserStore(dbPath)
+	if err != nil {
+		t.Fatalf("creating user store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("db file permissions = %o, want 600", got)
 	}
 }

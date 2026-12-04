@@ -96,6 +96,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
           tags: |
             # SHA tag on every build
             type=sha,prefix=,format=short
@@ -142,7 +144,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Promote minor alias if newest in series
+      - name: Promote minor alias to newest published patch in series
         env:
           CURRENT_TAG: ${{ github.ref_name }}
           MINOR_SERIES: ${{ needs.publish.outputs.minor_series }}
@@ -151,24 +153,40 @@ jobs:
         run: |
           set -euo pipefail
           AUTH_B64=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
-          LATEST_TAG=$(
+          RAW_TAGS=$(
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
               ls-remote --tags --refs "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/v${MINOR_SERIES}.*" \
               | awk '{print $2}' \
               | sed 's#^refs/tags/##' \
               | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -V \
-              | tail -n 1
+              | sort -rV
           )
-          if [ -z "$LATEST_TAG" ]; then
+          if [ -z "$RAW_TAGS" ]; then
             echo "::error::Failed to resolve tags for series v${MINOR_SERIES}.*"
             exit 1
           fi
-          if [ "$LATEST_TAG" != "$CURRENT_TAG" ]; then
-            echo "Skipping ${MINOR_SERIES} alias update: ${LATEST_TAG} is newer than ${CURRENT_TAG}"
-            exit 0
-          fi
-          echo "Updating ${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES} -> ${IMAGE_DIGEST} (latest tag: ${LATEST_TAG})"
-          docker buildx imagetools create \
-            -t "${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES}" \
-            "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          mapfile -t SERIES_TAGS <<< "$RAW_TAGS"
+          for TAG in "${SERIES_TAGS[@]}"; do
+            if [ "$TAG" = "$CURRENT_TAG" ]; then
+              echo "Updating ${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES} -> ${IMAGE_DIGEST} (tag: ${CURRENT_TAG})"
+              docker buildx imagetools create \
+                -t "${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES}" \
+                "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+              exit 0
+            fi
+            CANDIDATE_VER="${TAG#v}"
+            if INSPECT_OUT=$(docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${CANDIDATE_VER}" 2>&1); then
+              echo "Updating ${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES} -> ${CANDIDATE_VER} (newer than ${CURRENT_TAG} and already published)"
+              docker buildx imagetools create \
+                -t "${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES}" \
+                "${REGISTRY}/${IMAGE_NAME}:${CANDIDATE_VER}"
+              exit 0
+            elif grep -Eqi 'not found|manifest unknown|404' <<< "$INSPECT_OUT"; then
+              echo "Newer tag ${TAG} is not published in ${REGISTRY} yet; checking next tag"
+            else
+              echo "::error::Failed to inspect ${REGISTRY}/${IMAGE_NAME}:${CANDIDATE_VER}: ${INSPECT_OUT}"
+              exit 1
+            fi
+          done
+          echo "::error::Current tag ${CURRENT_TAG} not found in series v${MINOR_SERIES}.*"
+          exit 1

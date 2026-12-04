@@ -48,3 +48,21 @@ func TestMaaSProviders_InVertexAIProviders(t *testing.T) {
 		}
 	}
 }
+
+// TestMaaSProviders_InPricingToCompat verifies that every MaaS provider is
+// mapped in pricingToCompat and that all compat target routes exist in
+// allKnownProviders().
+func TestMaaSProviders_InPricingToCompat(t *testing.T) {
+	for name := range maaSProviderRegion {
+		if _, ok := pricingToCompat[name]; !ok {
+			t.Errorf("MaaS provider %q is in maaSProviderRegion but missing from pricingToCompat", name)
+		}
+	}
+
+	known := allKnownProviders()
+	for pricingProv, compatRoute := range pricingToCompat {
+		if !known[compatRoute] {
+			t.Errorf("pricingToCompat[%q] = %q is not in allKnownProviders()", pricingProv, compatRoute)
+		}
+	}
+}

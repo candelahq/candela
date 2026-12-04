@@ -165,6 +165,18 @@
     "fallback_output_per_million": 20
   },
   {
+    "model": "gemini-4-carbon",
+    "provider": "google",
+    "input_per_million": 4,
+    "output_per_million": 20
+  },
+  {
+    "model": "gemini-4-hydrogen",
+    "provider": "google",
+    "input_per_million": 1.5,
+    "output_per_million": 7.5
+  },
+  {
     "model": "gemini-4-neon",
     "provider": "google",
     "input_per_million": 3,

@@ -257,6 +257,12 @@ func main() {
 		handleAuth(authArgs)
 	case "forecast":
 		cmdForecast()
+	case "antigravity":
+		var agyArgs []string
+		if len(os.Args) > 2 {
+			agyArgs = os.Args[2:]
+		}
+		handleAntigravity(agyArgs)
 	case "version":
 		fmt.Printf("candela %s\n", version)
 	default:
@@ -273,6 +279,7 @@ Usage:
   candela doctor --fix   Fix port conflicts
   candela watch [flags]  Stream live traces
   candela run [flags]    Run in foreground
+  candela antigravity    Google Antigravity Enterprise Gateway helpers
   candela auth login --provider gcp   Login to GCP via browser
   candela auth login --provider aws   Login to AWS
   candela auth status                 Show credential status

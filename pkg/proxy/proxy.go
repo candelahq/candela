@@ -292,6 +292,7 @@ type Proxy struct {
 	compatModels     []CompatModel // configured models for per-provider /models responses
 	modelListJSON    atomic.Value  // cached []byte JSON response for /v1/models
 	modelProviderMap atomic.Value  // cached map[string]string (model→provider) for O(1) lookups
+	modelAliasMap    atomic.Value  // cached map[string]string (alias→canonical model ID)
 	compatMu         sync.RWMutex  // guards compatModels reads during refresh
 
 	// CRIT-3: Durable outbox for failed DeductSpend calls.
@@ -682,8 +683,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // CompatModel maps a model ID to a provider name for LM Studio compat mode.
 type CompatModel struct {
-	ID       string `yaml:"id" json:"id"`
-	Provider string `yaml:"provider" json:"provider"`
+	ID       string   `yaml:"id" json:"id"`
+	Provider string   `yaml:"provider" json:"provider"`
+	Aliases  []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+}
+
+var digitDotDigitRe = regexp.MustCompile(`(\d)\.(\d)`)
+
+// dotToDashVersionAlias converts numeric version dots (e.g. "claude-opus-5.5")
+// to hyphens ("claude-opus-5-5"). Returns "" if unchanged.
+func dotToDashVersionAlias(id string) string {
+	out := id
+	for {
+		next := digitDotDigitRe.ReplaceAllString(out, "$1-$2")
+		if next == out {
+			break
+		}
+		out = next
+	}
+	if out == id {
+		return ""
+	}
+	return out
 }
 
 // RegisterCompatRoutes registers OpenAI-compatible routes at /v1/ (no /proxy/ prefix).
@@ -715,6 +736,18 @@ func (p *Proxy) RegisterCompatRoutes(mux *http.ServeMux, models []CompatModel) {
 			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 		}
 	})
+
+	// Antigravity Enterprise Gateway telemetry stubs for wireProtocol="openai"
+	// clients pointing at the root compat base URL.
+	telemetryOK := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 1<<20))
+		_ = r.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{}"))
+	}
+	mux.HandleFunc("POST /v1beta:recordMetrics", telemetryOK)
+	mux.HandleFunc("POST /v1beta1:recordMetrics", telemetryOK)
 
 	// POST /v1/chat/completions — route to provider based on model name in body.
 	// The model→provider lookup uses an atomic map for O(1) lock-free lookups.
@@ -748,6 +781,18 @@ func (p *Proxy) RegisterCompatRoutes(mux *http.ServeMux, models []CompatModel) {
 		}
 
 		providerName, ok := lookupProvider(req.Model)
+		if !ok {
+			if aliasMap, loaded := p.modelAliasMap.Load().(map[string]string); loaded {
+				if resolved, found := aliasMap[req.Model]; found {
+					if prov, provOK := lookupProvider(resolved); provOK {
+						slog.Info("compat: resolved model alias", "from", req.Model, "to", resolved)
+						providerName = prov
+						ok = true
+						body = rewriteModelField(body, resolved)
+					}
+				}
+			}
+		}
 		if !ok {
 			// Try prefix-based alias resolution (e.g. "claude-sonnet-4" → "claude-sonnet-4-20250514").
 			// Use the atomic map for lock-free iteration.
@@ -810,6 +855,32 @@ func (p *Proxy) setModels(models []CompatModel) {
 		providerMap[m.ID] = m.Provider
 	}
 	p.modelProviderMap.Store(providerMap)
+
+	// Build alias→canonical lookup map (canonical IDs always take precedence).
+	aliasMap := make(map[string]string)
+	for _, m := range pricedModels {
+		for _, alias := range m.Aliases {
+			if alias == "" || alias == m.ID {
+				continue
+			}
+			if _, exists := providerMap[alias]; exists {
+				continue
+			}
+			if _, exists := aliasMap[alias]; !exists {
+				aliasMap[alias] = m.ID
+			}
+		}
+		if m.Provider == "anthropic" {
+			if dash := dotToDashVersionAlias(m.ID); dash != "" && dash != m.ID {
+				if _, exists := providerMap[dash]; !exists {
+					if _, exists := aliasMap[dash]; !exists {
+						aliasMap[dash] = m.ID
+					}
+				}
+			}
+		}
+	}
+	p.modelAliasMap.Store(aliasMap)
 
 	p.modelListJSON.Store(buildModelsResponse(pricedModels))
 	slog.Info("📋 model list updated", "models", len(pricedModels))

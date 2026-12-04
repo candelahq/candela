@@ -62,3 +62,18 @@ func allKnownProviders() map[string]bool {
 	}
 	return m
 }
+
+// pricingToCompat maps pricing/catalog provider names to the OpenAI-compatible
+// proxy route names used by /v1/models and POST /v1/chat/completions.
+var pricingToCompat = map[string]string{
+	"google":      "gemini-oai",  // Gemini via OpenAI-compat endpoint
+	"anthropic":   "anthropic",   // Anthropic with FormatTranslator (OpenAI→Messages)
+	"openai":      "openai",      // Native OpenAI passthrough
+	"mistral":     "mistral",     // Mistral via Vertex AI rawPredict
+	"deepseek":    "deepseek",    // DeepSeek R1 via Vertex AI OpenAI-compat
+	"deepseek-v3": "deepseek-v3", // DeepSeek V3 via Vertex AI OpenAI-compat
+	"qwen":        "qwen",        // Qwen via Vertex AI OpenAI-compat
+	"zai":         "zai",         // Z.AI GLM via Vertex AI OpenAI-compat
+	"meta":        "meta",        // Meta Llama via Vertex AI OpenAI-compat
+	"xai":         "xai",         // xAI Grok via Vertex AI OpenAI-compat
+}

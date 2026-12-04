@@ -283,12 +283,26 @@ func selectAntigravityTiers(models []string) (pro, flash, flashLite string) {
 	return pro, flash, flashLite
 }
 
-func printEnvExport(fish bool, name, val string) {
+// shellQuotePOSIX quotes s as a single-quoted POSIX shell literal so $, `, \, etc. are never expanded.
+func shellQuotePOSIX(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+// shellQuoteFish quotes s as a single-quoted Fish shell literal (escaping \ and ').
+func shellQuoteFish(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	return "'" + r.Replace(s) + "'"
+}
+
+func formatEnvExport(fish bool, name, val string) string {
 	if fish {
-		fmt.Printf("set -gx %s %q\n", name, val)
-		return
+		return fmt.Sprintf("set -gx %s %s", name, shellQuoteFish(val))
 	}
-	fmt.Printf("export %s=%q\n", name, val)
+	return fmt.Sprintf("export %s=%s", name, shellQuotePOSIX(val))
+}
+
+func printEnvExport(fish bool, name, val string) {
+	fmt.Println(formatEnvExport(fish, name, val))
 }
 
 func cmdAntigravityEnv(args []string) {
@@ -345,6 +359,9 @@ func buildAntigravityAdminSettingsWithOptions(existing []byte, gwURL, wireProtoc
 	if len(bytes.TrimSpace(existing)) > 0 {
 		if err := json.Unmarshal(existing, &root); err != nil {
 			return nil, fmt.Errorf("existing file is not valid JSON: %w", err)
+		}
+		if root == nil {
+			return nil, errors.New("existing file must be a JSON object, got null")
 		}
 	}
 
@@ -440,11 +457,11 @@ func cmdAntigravitySetup(args []string) {
 
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		printSetupPermissionHelp(targetPath, err)
+		printSetupPermissionHelp(targetPath, args, err)
 		os.Exit(1)
 	}
 	if err := os.WriteFile(targetPath, out, 0o644); err != nil {
-		printSetupPermissionHelp(targetPath, err)
+		printSetupPermissionHelp(targetPath, args, err)
 		os.Exit(1)
 	}
 
@@ -453,19 +470,59 @@ func cmdAntigravitySetup(args []string) {
 	fmt.Printf("   wireProtocol: %s\n", proto)
 }
 
-func printSetupPermissionHelp(targetPath string, err error) {
+func isSafeShellWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '-', '_', '.', '/', ':', '=', ',':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func formatSetupPrintCommand(args []string) string {
+	parts := []string{"candela", "antigravity", "setup"}
+	for _, arg := range args {
+		if arg == "--print" || arg == "--dry-run" {
+			continue
+		}
+		if isSafeShellWord(arg) {
+			parts = append(parts, arg)
+		} else {
+			parts = append(parts, shellQuotePOSIX(arg))
+		}
+	}
+	parts = append(parts, "--print")
+	return strings.Join(parts, " ")
+}
+
+func printSetupPermissionHelp(targetPath string, args []string, err error) {
 	if errors.Is(err, os.ErrPermission) {
 		dir := filepath.Dir(targetPath)
+		setupCmd := formatSetupPrintCommand(args)
 		fmt.Fprintf(os.Stderr, "Permission denied writing %s.\n", targetPath)
 		if runtime.GOOS == "windows" {
-			fmt.Fprintf(os.Stderr, "Run from an Administrator terminal, or write the output of:\n  candela antigravity setup --print\nto %s\n", targetPath)
+			fmt.Fprintf(os.Stderr, "Run from an Administrator terminal, or write the output of:\n  %s\nto %s\n", setupCmd, targetPath)
 		} else {
-			fmt.Fprintf(os.Stderr, "Run with sudo:\n  sudo mkdir -p %q && candela antigravity setup --print | sudo tee %q > /dev/null\n", dir, targetPath)
+			fmt.Fprintf(os.Stderr, "Run with sudo:\n  sudo mkdir -p %s && %s | sudo tee %s > /dev/null\n", shellQuotePOSIX(dir), setupCmd, shellQuotePOSIX(targetPath))
 		}
 		return
 	}
 	fmt.Fprintf(os.Stderr, "error writing %s: %v\n", targetPath, err)
 }
+
+// antigravityProbeClient allows tests to inject a deterministic HTTP transport
+// for local proxy readiness checks.
+var antigravityProbeClient *http.Client
 
 // inspectAntigravityStatus gathers Antigravity gateway configuration and runtime readiness.
 func inspectAntigravityStatus(port int, cfg *Config, adminSettingsPath string) AntigravityStatus {
@@ -487,7 +544,10 @@ func inspectAntigravityStatus(port int, cfg *Config, adminSettingsPath string) A
 	}
 
 	// Check if proxy is running on port.
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := antigravityProbeClient
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second}
+	}
 	if resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/_local/", port)); err == nil {
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
@@ -549,7 +609,8 @@ func inspectAntigravityStatus(port int, cfg *Config, adminSettingsPath string) A
 
 	// Summarize issues.
 	anyConfigured := st.Env.Configured || (st.AdminSettings.Exists && st.AdminSettings.Enabled)
-	if !anyConfigured {
+	adminBroken := (st.AdminSettings.Exists && !st.AdminSettings.ValidJSON) || st.AdminSettings.Error != ""
+	if !anyConfigured && !adminBroken {
 		st.Issues = append(st.Issues, "neither AGY_LLM_GATEWAY_* env vars nor admin_settings.json is configured; Antigravity will bypass Candela")
 	}
 	if st.Env.Configured {
@@ -571,7 +632,9 @@ func inspectAntigravityStatus(port int, cfg *Config, adminSettingsPath string) A
 		if !st.AdminSettings.ValidJSON {
 			st.Issues = append(st.Issues, fmt.Sprintf("admin_settings.json is invalid JSON: %s", st.AdminSettings.Error))
 		} else if st.AdminSettings.Enabled {
-			if st.AdminSettings.PortMismatch {
+			if st.AdminSettings.URL == "" {
+				st.Issues = append(st.Issues, "admin_settings.json gateway.url is empty")
+			} else if st.AdminSettings.PortMismatch {
 				st.Issues = append(st.Issues, fmt.Sprintf("admin_settings.json gateway.url (%s) does not target port %d", st.AdminSettings.URL, port))
 			} else if st.AdminSettings.PathMismatch {
 				st.Issues = append(st.Issues, fmt.Sprintf("admin_settings.json gateway.url (%s) does not match wireProtocol %q (expected %s)", st.AdminSettings.URL, st.AdminSettings.WireProtocol, antigravityGatewayURLForProtocol(port, st.AdminSettings.WireProtocol)))
@@ -583,6 +646,8 @@ func inspectAntigravityStatus(port int, cfg *Config, adminSettingsPath string) A
 				st.Issues = append(st.Issues, "admin_settings.json gateway.apiKey is empty")
 			}
 		}
+	} else if st.AdminSettings.Error != "" {
+		st.Issues = append(st.Issues, fmt.Sprintf("admin_settings.json cannot be read: %s", st.AdminSettings.Error))
 	}
 	if anyConfigured && !st.ProxyRunning {
 		st.Issues = append(st.Issues, fmt.Sprintf("candela proxy is stopped on :%d — Antigravity requests will fail closed (connection refused) until `candela start` is run", port))

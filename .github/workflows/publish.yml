@@ -46,6 +46,9 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      minor_series: ${{ steps.semver.outputs.minor_series }}
     # Only run if CI succeeded (or if manually triggered / tag push).
     if: >
       github.event_name == 'workflow_dispatch' ||
@@ -76,6 +79,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve minor alias series
+        id: semver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "minor_series=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "minor_series=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Extract metadata (tags, labels)
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -86,14 +101,15 @@ jobs:
             type=sha,prefix=,format=short
             # latest on main
             type=raw,value=latest,enable={{is_default_branch}}
-            # Semver tags on version pushes
+            # Semver patch tags on version pushes; the mutable {{major}}.{{minor}}
+            # alias is updated by the serialized update-minor-alias job.
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -103,3 +119,56 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           # Cache disabled: GHA cache caused stale binaries to ship without
           # security fixes (v0.7.1 incident). Build time (~2 min) is acceptable.
+
+  update-minor-alias:
+    name: Update minor alias
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: publish
+    if: >
+      needs.publish.outputs.minor_series != '' &&
+      needs.publish.outputs.digest != ''
+    concurrency:
+      group: publish-minor-alias-${{ needs.publish.outputs.minor_series }}
+      cancel-in-progress: false
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Promote minor alias if newest in series
+        env:
+          CURRENT_TAG: ${{ github.ref_name }}
+          MINOR_SERIES: ${{ needs.publish.outputs.minor_series }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH_B64=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          LATEST_TAG=$(
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              ls-remote --tags --refs "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/v${MINOR_SERIES}.*" \
+              | awk '{print $2}' \
+              | sed 's#^refs/tags/##' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1
+          )
+          if [ -z "$LATEST_TAG" ]; then
+            echo "::error::Failed to resolve tags for series v${MINOR_SERIES}.*"
+            exit 1
+          fi
+          if [ "$LATEST_TAG" != "$CURRENT_TAG" ]; then
+            echo "Skipping ${MINOR_SERIES} alias update: ${LATEST_TAG} is newer than ${CURRENT_TAG}"
+            exit 0
+          fi
+          echo "Updating ${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES} -> ${IMAGE_DIGEST} (latest tag: ${LATEST_TAG})"
+          docker buildx imagetools create \
+            -t "${REGISTRY}/${IMAGE_NAME}:${MINOR_SERIES}" \
+            "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"

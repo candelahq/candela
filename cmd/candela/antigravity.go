@@ -347,6 +347,33 @@ func cmdAntigravityEnv(args []string) {
 	}
 }
 
+// antigravityModelMaxOutputTokens returns a sensible maxOutputTokens hint for
+// model families that Antigravity does not natively recognize (and would
+// otherwise cap at 4096 output tokens in models.list). Returns 0 for native
+// Gemini/Claude models so Antigravity uses its built-in limits.
+func antigravityModelMaxOutputTokens(modelID string) int {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if strings.HasPrefix(lower, "gemini-") || strings.HasPrefix(lower, "claude-") {
+		return 0
+	}
+	return 16384
+}
+
+// registerAntigravityTelemetryStubs mounts local 200 OK stubs for Antigravity's
+// root-level telemetry calls so wireProtocol="openai" sessions pointing at
+// http://127.0.0.1:<port> do not depend on remote GLB path rules.
+func registerAntigravityTelemetryStubs(mux *http.ServeMux) {
+	telemetryOK := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 1<<20))
+		_ = r.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{}"))
+	}
+	mux.HandleFunc("POST /v1beta:recordMetrics", telemetryOK)
+	mux.HandleFunc("POST /v1beta1:recordMetrics", telemetryOK)
+}
+
 func buildAntigravityAdminSettings(existing []byte, gwURL string) ([]byte, error) {
 	return buildAntigravityAdminSettingsWithOptions(existing, gwURL, antigravityWireProtocolGenAI, nil)
 }
@@ -380,7 +407,11 @@ func buildAntigravityAdminSettingsWithOptions(existing []byte, gwURL, wireProtoc
 	if len(models) > 0 {
 		list := make([]map[string]any, 0, len(models))
 		for _, id := range models {
-			list = append(list, map[string]any{"modelId": id})
+			entry := map[string]any{"modelId": id}
+			if maxOut := antigravityModelMaxOutputTokens(id); maxOut > 0 {
+				entry["maxOutputTokens"] = maxOut
+			}
+			list = append(list, entry)
 		}
 		root["models"] = map[string]any{
 			"defaultModelId": models[0],
@@ -795,7 +826,7 @@ func cmdAntigravityVerify(args []string) {
 
 	port := resolvePort(args)
 	gwURL := antigravityGatewayURLForProtocol(port, proto)
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second}
 
 	if proto == antigravityWireProtocolOpenAI {
 		modelsURL := gwURL + "/v1/models"

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,12 @@ import (
 	"strings"
 	"testing"
 )
+
+type failingRoundTripper struct{ err error }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
 
 func TestAntigravityGatewayURL(t *testing.T) {
 	if got := antigravityGatewayURL(8181); got != "http://127.0.0.1:8181/proxy/gemini-vertex" {
@@ -90,9 +97,15 @@ func TestBuildAntigravityAdminSettings_FreshAndMerge(t *testing.T) {
 		t.Error("expected existing 'customHeaders' in gateway to be preserved")
 	}
 
-	// Invalid JSON returns error.
+	// Invalid JSON and null root return error; empty object {} succeeds.
 	if _, err := buildAntigravityAdminSettings([]byte("{not-json"), "http://127.0.0.1:8181/proxy/gemini-vertex"); err == nil {
 		t.Error("expected error for invalid JSON")
+	}
+	if _, err := buildAntigravityAdminSettings([]byte("null\n"), "http://127.0.0.1:8181/proxy/gemini-vertex"); err == nil {
+		t.Error("expected error for null JSON root")
+	}
+	if _, err := buildAntigravityAdminSettings([]byte("{}"), "http://127.0.0.1:8181/proxy/gemini-vertex"); err != nil {
+		t.Errorf("unexpected error for empty object {}: %v", err)
 	}
 
 	// OpenAI protocol with explicit models list overwrites models.defaultModelId and models.list.
@@ -204,21 +217,22 @@ func TestInspectAndDoctorAntigravity(t *testing.T) {
 		t.Fatalf("expected warn on port mismatch, got %+v", repMismatch.Checks)
 	}
 
-	// 4. Configured while proxy is stopped -> warn about fail-closed.
+	// 4. Configured while proxy is stopped -> warn about fail-closed (deterministic failing transport).
 	t.Setenv("AGY_LLM_GATEWAY_URL", "")
 	t.Setenv("AGY_LLM_GATEWAY_API_KEY", "")
 	t.Setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "")
-	unusedPort := port + 1000
-	if unusedPort > 65000 {
-		unusedPort = port - 1000
-	}
-	stoppedData, _ := buildAntigravityAdminSettings(nil, antigravityGatewayURL(unusedPort))
+	prevClient := antigravityProbeClient
+	antigravityProbeClient = &http.Client{Transport: failingRoundTripper{err: errors.New("connection refused")}}
+	t.Cleanup(func() { antigravityProbeClient = prevClient })
+
+	stoppedData, _ := buildAntigravityAdminSettings(nil, antigravityGatewayURL(port))
 	_ = os.WriteFile(adminPath, stoppedData, 0o644)
 	repStopped := &DoctorReport{}
-	checkAntigravity(repStopped, unusedPort, cfg, adminPath)
+	checkAntigravity(repStopped, port, cfg, adminPath)
 	if len(repStopped.Checks) != 1 || repStopped.Checks[0].Status != "warn" || !strings.Contains(repStopped.Checks[0].Message, "fail closed") {
 		t.Fatalf("expected fail-closed warning, got %+v", repStopped.Checks)
 	}
+	antigravityProbeClient = prevClient
 
 	// 5. OpenAI wireProtocol in env vars targeting root port -> pass.
 	emptyAdmin := filepath.Join(tmpDir, "missing_admin.json")
@@ -296,5 +310,82 @@ func TestDiscoverAntigravityModelsAndTiers(t *testing.T) {
 	fallback := discoverAntigravityModels(1, "genai")
 	if len(fallback) == 0 {
 		t.Error("expected non-empty fallback model list")
+	}
+}
+
+func TestFormatEnvExport_ShellQuoting(t *testing.T) {
+	payload := `$(id),` + "`whoami`" + `,$HOME,a'b\c`
+
+	posix := formatEnvExport(false, "AGY_LLM_GATEWAY_MODELS", payload)
+	wantPOSIX := `export AGY_LLM_GATEWAY_MODELS='$(id),` + "`whoami`" + `,$HOME,a'\''b\c'`
+	if posix != wantPOSIX {
+		t.Errorf("POSIX export:\n got:  %s\n want: %s", posix, wantPOSIX)
+	}
+
+	fish := formatEnvExport(true, "AGY_LLM_GATEWAY_MODELS", payload)
+	wantFish := `set -gx AGY_LLM_GATEWAY_MODELS '$(id),` + "`whoami`" + `,$HOME,a\'b\\c'`
+	if fish != wantFish {
+		t.Errorf("Fish export:\n got:  %s\n want: %s", fish, wantFish)
+	}
+}
+
+func TestFormatSetupPrintCommand(t *testing.T) {
+	cmd := formatSetupPrintCommand([]string{
+		"--protocol", "openai",
+		"--port", "8182",
+		"--models", "claude-opus-5.5,gemini-4-neon",
+		"--path", "/tmp/my dir/admin_settings.json",
+		"--dry-run",
+	})
+	want := "candela antigravity setup --protocol openai --port 8182 --models claude-opus-5.5,gemini-4-neon --path '/tmp/my dir/admin_settings.json' --print"
+	if cmd != want {
+		t.Errorf("formatSetupPrintCommand:\n got:  %s\n want: %s", cmd, want)
+	}
+}
+
+func TestCheckAntigravity_EmptyURLAndInvalidOrUnreadableAdminSettings(t *testing.T) {
+	t.Setenv("AGY_LLM_GATEWAY_URL", "")
+	t.Setenv("AGY_LLM_GATEWAY_API_KEY", "")
+	t.Setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "")
+
+	port := startMockLocalProxy(t)
+	cfg := &Config{Remote: "https://candela.example.com", Port: port}
+	tmpDir := t.TempDir()
+
+	// 1. Enabled admin_settings.json with empty URL -> warn about empty url.
+	emptyURLPath := filepath.Join(tmpDir, "empty_url.json")
+	_ = os.WriteFile(emptyURLPath, []byte(`{"gateway":{"enabled":true,"url":"","apiKey":"candela-local","wireProtocol":"genai"}}`), 0o644)
+	repEmpty := &DoctorReport{}
+	checkAntigravity(repEmpty, port, cfg, emptyURLPath)
+	if len(repEmpty.Checks) != 1 || repEmpty.Checks[0].Status != "warn" || !strings.Contains(repEmpty.Checks[0].Message, "gateway.url is empty") {
+		t.Fatalf("expected empty gateway.url warning, got %+v", repEmpty.Checks)
+	}
+
+	// 2. Disabled admin_settings.json with empty URL -> exempt from empty URL error.
+	disabledPath := filepath.Join(tmpDir, "disabled.json")
+	_ = os.WriteFile(disabledPath, []byte(`{"gateway":{"enabled":false,"url":""}}`), 0o644)
+	stDisabled := inspectAntigravityStatus(port, cfg, disabledPath)
+	for _, issue := range stDisabled.Issues {
+		if strings.Contains(issue, "gateway.url is empty") {
+			t.Errorf("disabled gateway should not report empty URL issue, got %q", issue)
+		}
+	}
+
+	// 3. Invalid JSON in admin_settings.json with no env vars -> doctor warns about invalid JSON.
+	badJSONPath := filepath.Join(tmpDir, "bad.json")
+	_ = os.WriteFile(badJSONPath, []byte("{broken"), 0o644)
+	repBad := &DoctorReport{}
+	checkAntigravity(repBad, port, cfg, badJSONPath)
+	if len(repBad.Checks) != 1 || repBad.Checks[0].Status != "warn" || !strings.Contains(repBad.Checks[0].Message, "invalid JSON") {
+		t.Fatalf("expected invalid JSON warning in doctor, got %+v", repBad.Checks)
+	}
+
+	// 4. Unreadable admin_settings.json (directory path) with no env vars -> doctor warns about read error.
+	unreadableDir := filepath.Join(tmpDir, "dir_as_file")
+	_ = os.Mkdir(unreadableDir, 0o755)
+	repUnreadable := &DoctorReport{}
+	checkAntigravity(repUnreadable, port, cfg, unreadableDir)
+	if len(repUnreadable.Checks) != 1 || repUnreadable.Checks[0].Status != "warn" || !strings.Contains(repUnreadable.Checks[0].Message, "cannot be read") {
+		t.Fatalf("expected unreadable warning in doctor, got %+v", repUnreadable.Checks)
 	}
 }

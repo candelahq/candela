@@ -454,6 +454,15 @@ func checkPortConflicts(r *DoctorReport, port int, cfg *Config) {
 func checkAntigravity(r *DoctorReport, port int, cfg *Config, adminPath string) {
 	st := inspectAntigravityStatus(port, cfg, adminPath)
 	anyConfigured := st.Env.Configured || (st.AdminSettings.Exists && st.AdminSettings.Enabled)
+	adminBroken := (st.AdminSettings.Exists && !st.AdminSettings.ValidJSON) || st.AdminSettings.Error != ""
+	if adminBroken && !anyConfigured {
+		msg := fmt.Sprintf("admin_settings.json cannot be read: %s", st.AdminSettings.Error)
+		if st.AdminSettings.Exists && !st.AdminSettings.ValidJSON {
+			msg = fmt.Sprintf("admin_settings.json is invalid JSON: %s", st.AdminSettings.Error)
+		}
+		r.add("Antigravity", "warn", msg, st.AdminSettings.Path)
+		return
+	}
 	if !anyConfigured {
 		if st.AgyCLIPath != "" {
 			r.add("Antigravity", "warn",

@@ -3,6 +3,9 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -1053,5 +1056,25 @@ func TestPromptTokensAndCacheCostRoundTrip(t *testing.T) {
 	}
 	if diff := models[0].CacheCostUSD - 6.15e-5; diff > 1e-12 || diff < -1e-12 {
 		t.Errorf("model CacheCostUSD = %g, want 6.15e-05", models[0].CacheCostUSD)
+	}
+}
+
+func TestNewFileStoreRestrictsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support POSIX permission bits")
+	}
+	path := filepath.Join(t.TempDir(), "spans.db")
+	s, err := New(Config{Path: path})
+	if err != nil {
+		t.Fatalf("creating file store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat db file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("db file permissions = %o, want 600", got)
 	}
 }

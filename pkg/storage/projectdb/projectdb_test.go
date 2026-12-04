@@ -3,6 +3,8 @@ package projectdb
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/candelahq/candela/pkg/storage"
@@ -190,5 +192,25 @@ func TestGenerateAPIKey(t *testing.T) {
 	}
 	if key[:5] != "cdla_" {
 		t.Errorf("expected cdla_ prefix, got %q", key[:5])
+	}
+}
+
+func TestNewRestrictsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support POSIX permission bits")
+	}
+	path := filepath.Join(t.TempDir(), "projects.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("creating store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat db file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("db file permissions = %o, want 600", got)
 	}
 }

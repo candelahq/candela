@@ -49,6 +49,9 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("running migrations: %w", err)
 	}
 
+	// Spans contain LLM prompts/responses — restrict to owner-only (#578).
+	storage.RestrictFilePermissions(cfg.Path)
+
 	slog.Info("DuckDB store initialized", "path", cfg.Path)
 	return s, nil
 }

@@ -110,6 +110,9 @@ func cmdDoctorExpanded() {
 	// 9. Port conflicts — always included in report.
 	checkPortConflicts(report, port, cfg)
 
+	// 10. Antigravity Enterprise Gateway integration.
+	checkAntigravity(report, port, cfg, "")
+
 	// JSON output
 	if jsonOutput {
 		enc := json.NewEncoder(os.Stdout)
@@ -446,6 +449,49 @@ func checkPortConflicts(r *DoctorReport, port int, cfg *Config) {
 	if !hasConflict {
 		r.add("Port conflicts", "pass", "no conflicts detected", "")
 	}
+}
+
+func checkAntigravity(r *DoctorReport, port int, cfg *Config, adminPath string) {
+	st := inspectAntigravityStatus(port, cfg, adminPath)
+	anyConfigured := st.Env.Configured || (st.AdminSettings.Exists && st.AdminSettings.Enabled)
+	if !anyConfigured {
+		if st.AgyCLIPath != "" {
+			r.add("Antigravity", "warn",
+				"agy CLI found but gateway is not configured (bypasses Candela)",
+				`Run: candela antigravity setup  or  eval "$(candela antigravity env)"`)
+			return
+		}
+		r.add("Antigravity", "skip", "not configured",
+			`Run: candela antigravity setup  or  eval "$(candela antigravity env)"`)
+		return
+	}
+
+	if len(st.Issues) > 0 {
+		detail := ""
+		if len(st.Issues) > 1 {
+			detail = strings.Join(st.Issues[1:], "\n")
+		}
+		r.add("Antigravity", "warn", st.Issues[0], detail)
+		return
+	}
+
+	sources := []string{}
+	proto := antigravityWireProtocol
+	if st.Env.Configured {
+		sources = append(sources, "env")
+		if isValidAntigravityWireProtocol(st.Env.WireProtocol) {
+			proto = st.Env.WireProtocol
+		}
+	}
+	if st.AdminSettings.Exists && st.AdminSettings.Enabled {
+		sources = append(sources, "admin_settings.json")
+		if isValidAntigravityWireProtocol(st.AdminSettings.WireProtocol) {
+			proto = st.AdminSettings.WireProtocol
+		}
+	}
+	r.add("Antigravity", "pass",
+		fmt.Sprintf("configured (%s)", st.ExpectedURL),
+		fmt.Sprintf("Sources: %s, wireProtocol: %s", strings.Join(sources, ", "), proto))
 }
 
 // findConfigPath returns the path to the config file that loadConfig would use.

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/candelahq/candela/pkg/costcalc"
 )
 
 func TestBuildModelsResponse(t *testing.T) {
@@ -314,5 +316,134 @@ func TestCompatRoutes_ChatCompletions_InvalidJSON(t *testing.T) {
 
 	if resp.StatusCode != 400 {
 		t.Errorf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestCompatRoutes_ChatCompletions_AliasResolution(t *testing.T) {
+	var receivedModels []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &req)
+		receivedModels = append(receivedModels, req.Model)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{
+			"id": "chatcmpl-alias",
+			"object": "chat.completion",
+			"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+			"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+		}`)
+	}))
+	defer upstream.Close()
+
+	submitter := &mockSubmitter{}
+	calc := newCalcWithTestModels()
+	calc.SetPricing(costcalc.ModelPricing{Provider: "anthropic", Model: "claude-opus-5.5", InputPerMillion: 4, OutputPerMillion: 20})
+	calc.SetPricing(costcalc.ModelPricing{Provider: "anthropic", Model: "claude-sonnet-4.6", InputPerMillion: 3, OutputPerMillion: 15})
+	calc.SetPricing(costcalc.ModelPricing{Provider: "xai", Model: "grok-4.6", InputPerMillion: 2, OutputPerMillion: 6})
+
+	p, _ := New(Config{
+		Providers: []Provider{
+			{Name: "anthropic", UpstreamURL: upstream.URL},
+			{Name: "xai", UpstreamURL: upstream.URL},
+		},
+		ProjectID: "test",
+	}, submitter, calc)
+
+	models := []CompatModel{
+		{ID: "claude-opus-5.5", Provider: "anthropic", Aliases: []string{"claude-opus-5-5"}},
+		{ID: "claude-sonnet-4.6", Provider: "anthropic"},
+		{ID: "grok-4.6", Provider: "xai", Aliases: []string{"xai/grok-4.6"}},
+	}
+
+	mux := http.NewServeMux()
+	p.RegisterRoutes(mux)
+	p.RegisterCompatRoutes(mux, models)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. /v1/models should still list only canonical IDs.
+	modelsResp, err := http.Get(srv.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models failed: %v", err)
+	}
+	defer func() { _ = modelsResp.Body.Close() }()
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(modelsResp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	if len(list.Data) != 3 {
+		t.Fatalf("len(/v1/models) = %d, want 3", len(list.Data))
+	}
+
+	// 2. Explicit alias + auto Anthropic dot→dash alias + MaaS org-prefixed alias.
+	cases := []struct {
+		reqModel  string
+		wantModel string
+	}{
+		{reqModel: "claude-opus-5-5", wantModel: "claude-opus-5.5"},
+		{reqModel: "claude-sonnet-4-6", wantModel: "claude-sonnet-4.6"},
+		{reqModel: "xai/grok-4.6", wantModel: "grok-4.6"},
+		{reqModel: "grok-4.6", wantModel: "grok-4.6"},
+	}
+
+	for _, tc := range cases {
+		body := fmt.Sprintf(`{"model": %q, "messages": [{"role": "user", "content": "hi"}]}`, tc.reqModel)
+		resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions (%s) failed: %v", tc.reqModel, err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST (%s) status = %d, body = %s", tc.reqModel, resp.StatusCode, respBody)
+		}
+	}
+
+	wantReceived := []string{"claude-opus-5.5", "claude-sonnet-4.6", "grok-4.6", "grok-4.6"}
+	if len(receivedModels) != len(wantReceived) {
+		t.Fatalf("receivedModels = %v, want %v", receivedModels, wantReceived)
+	}
+	for i, want := range wantReceived {
+		if receivedModels[i] != want {
+			t.Errorf("receivedModels[%d] = %q, want %q", i, receivedModels[i], want)
+		}
+	}
+}
+
+func TestCompatRoutes_AntigravityRootTelemetry(t *testing.T) {
+	submitter := &mockSubmitter{}
+	calc := newCalcWithTestModels()
+	p, _ := New(Config{
+		Providers: []Provider{{Name: "openai", UpstreamURL: "http://unused"}},
+		ProjectID: "test",
+	}, submitter, calc)
+
+	mux := http.NewServeMux()
+	p.RegisterRoutes(mux)
+	p.RegisterCompatRoutes(mux, []CompatModel{{ID: "gpt-4o", Provider: "openai"}})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for _, path := range []string{"/v1beta:recordMetrics", "/v1beta1:recordMetrics"} {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(`{"events":[]}`))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("POST %s status = %d, want 200", path, resp.StatusCode)
+		}
+		if strings.TrimSpace(string(body)) != "{}" {
+			t.Errorf("POST %s body = %q, want {}", path, string(body))
+		}
 	}
 }

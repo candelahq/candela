@@ -406,6 +406,7 @@ func main() {
 	slog.Info("catalog store initialized", "backend", catalogStore.Source(), "writable", catalogStore.Writable())
 
 	// If the catalog is backed by a real store (not config), load entries into Calculator.
+	var initialCatalogEntries []catalog.Entry
 	if catalogStore.Source() != "config" {
 		ctx := context.Background()
 		entries, err := catalogStore.List(ctx, false) // only enabled models needed for pricing
@@ -414,6 +415,7 @@ func main() {
 			calc.LoadDefaults() // fall back to embedded pricing
 			slog.Warn("catalog unavailable, fell back to embedded pricing")
 		} else {
+			initialCatalogEntries = entries
 			calc.LoadFromCatalog(entries)
 		}
 	}
@@ -1003,20 +1005,6 @@ func main() {
 
 			llmProxy.RegisterRoutes(mux)
 
-			// Build compat model list from the cost calculator's pricing table.
-			// Map pricing provider names → OpenAI-compatible proxy route names.
-			// Only include models whose compat provider is active.
-			pricingToCompat := map[string]string{
-				"google":      "gemini-oai",  // Gemini via OpenAI-compat endpoint
-				"anthropic":   "anthropic",   // Anthropic with FormatTranslator (OpenAI→Messages)
-				"openai":      "openai",      // Native OpenAI passthrough
-				"mistral":     "mistral",     // Mistral via Vertex AI rawPredict
-				"deepseek":    "deepseek",    // DeepSeek R1 via Vertex AI OpenAI-compat
-				"deepseek-v3": "deepseek-v3", // DeepSeek V3 via Vertex AI OpenAI-compat
-				"qwen":        "qwen",        // Qwen via Vertex AI OpenAI-compat
-				"zai":         "zai",         // Z.AI GLM via Vertex AI OpenAI-compat
-			}
-
 			// Build set of active provider names for quick lookup.
 			activeSet := make(map[string]bool, len(activeProviders))
 			for _, p := range activeProviders {
@@ -1027,7 +1015,14 @@ func main() {
 			// (e.g. "claude-sonnet-4") and dated variants ("claude-sonnet-4-20250514")
 			// that resolve to the same underlying model. Keep all of them — the
 			// compat layer's prefix-based alias resolution handles short→long mapping.
-			buildCompatModels := func() []proxy.CompatModel {
+			buildCompatModels := func(entries []catalog.Entry) []proxy.CompatModel {
+				providerModelIDs := make(map[string]string, len(entries))
+				for _, e := range entries {
+					if e.ProviderModelID != "" && e.ProviderModelID != e.ModelID {
+						providerModelIDs[e.Provider+"/"+e.ModelID] = e.ProviderModelID
+					}
+				}
+
 				seen := make(map[string]bool)
 				var models []proxy.CompatModel
 				for _, m := range calc.Models() {
@@ -1040,10 +1035,14 @@ func main() {
 						continue
 					}
 					seen[key] = true
-					models = append(models, proxy.CompatModel{
+					cm := proxy.CompatModel{
 						ID:       m.Model,
 						Provider: compatProvider,
-					})
+					}
+					if pmid := providerModelIDs[m.Provider+"/"+m.Model]; pmid != "" {
+						cm.Aliases = []string{pmid}
+					}
+					models = append(models, cm)
 				}
 
 				// Append models explicitly configured in proxy.lmstudio.models (#708).
@@ -1078,7 +1077,7 @@ func main() {
 				return models
 			}
 
-			compatModels := buildCompatModels()
+			compatModels := buildCompatModels(initialCatalogEntries)
 
 			if len(compatModels) > 0 {
 				llmProxy.RegisterCompatRoutes(mux, compatModels)
@@ -1105,7 +1104,7 @@ func main() {
 								continue
 							}
 							calc.LoadFromCatalog(entries)
-							refreshed := buildCompatModels()
+							refreshed := buildCompatModels(entries)
 							llmProxy.RefreshModels(refreshed)
 						case <-catalogDone:
 							return

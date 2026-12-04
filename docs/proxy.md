@@ -574,23 +574,23 @@ for maximum cache reuse across turns.
 
 ## 🚀 Google Antigravity (Enterprise Gateway)
 
-Candela supports [Google Antigravity Enterprise Gateway](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway) using the native **`genai`** wire protocol (`Candela v0.12.2+`), preserving per-developer budgets, IAP identity, and span attribution.
+Candela supports [Google Antigravity Enterprise Gateway](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway) in two modes while preserving per-developer budgets, IAP identity, and span attribution:
 
-### Endpoint & Capabilities
-- **Endpoint**: `http://127.0.0.1:8181/proxy/gemini-vertex` (`wireProtocol: "genai"`)
-- **Provider registration**: If `proxy.providers` is explicitly configured on `candela-server`, include `gemini-vertex` so the `/proxy/gemini-vertex` route is registered.
-- **Why `genai`**: Works across all Antigravity surfaces — the Antigravity desktop app, `agy` CLI, VS Code, JetBrains, and Zed (ACP requires `genai`).
+### Wire Protocols (`genai` vs `openai`)
+- **`genai` (default, Gemini-only + ACP)**: `http://127.0.0.1:8181/proxy/gemini-vertex` (`wireProtocol: "genai"`). Works across all Antigravity surfaces — the Antigravity desktop app, `agy` CLI, VS Code, JetBrains, and Zed (ACP requires `genai`).
+- **`openai` (multi-provider)**: `http://127.0.0.1:8181` (`wireProtocol: "openai"`). Routes through Candela's unified `/v1/chat/completions` router so `agy` CLI, Antigravity App, and VS Code can use **Claude (Opus/Sonnet/Haiku), Gemini, DeepSeek, Qwen, GLM, Mistral, and xAI Grok** in the same session. *(JetBrains/Zed ACP does not support `openai`.)*
+- **Provider registration**: If `proxy.providers` is explicitly configured on `candela-server`, include `gemini-vertex` for `genai` mode.
 - **Built-in support (`gemini-vertex` / `google`)**:
   - Action-aware Vertex AI path rewriting across `v1beta` and `v1beta1` (`:streamGenerateContent`, `:generateContent`, `:countTokens`).
   - Preserves `?alt=sse` while stripping placeholder `?key=` query parameters on managed-auth routes.
   - Extracts token usage, cached token counts (`cachedContentTokenCount`), model versions, and `thought_signature` values from Google SSE streams (`data: {...}` and `data:{...}`).
-  - Returns local `200 OK ({})` for Antigravity telemetry endpoints (`/v1beta:*`, `/v1beta1:*`).
+  - Returns local `200 OK ({})` for Antigravity telemetry endpoints (`/v1beta:*`, `/v1beta1:*`, and root `/v1beta:recordMetrics` / `/v1beta1:recordMetrics`).
   - Allows up to `60m` for streaming requests (`5m` for non-streaming) and forwards `User-Agent`, `X-Goog-Api-Client`, and `X-Cost-Center`.
   - If hosting `candela-server` on Cloud Run, set service request `timeout = "3600s"` (Serverless NEG GLB backends defer to Cloud Run's timeout).
 
 ### Prerequisites (Team Mode)
 
-The `/proxy/gemini-vertex` route requires `candela` running in **team mode** (`remote`, `audience`, and `iap_service_account` configured in `~/.config/candela/config.yaml`, or pointing directly at a `candela-server` instance configured with Vertex AI):
+Both modes require `candela` running in **team mode** (`remote`, `audience`, and `iap_service_account` configured in `~/.config/candela/config.yaml`, or pointing directly at a `candela-server` instance configured with Vertex AI):
 
 ```bash
 candela auth login --provider gcp
@@ -602,16 +602,30 @@ candela start
 ### Quickstart (`agy` CLI)
 
 ```bash
-export AGY_LLM_GATEWAY_URL="http://127.0.0.1:8181/proxy/gemini-vertex"
-export AGY_LLM_GATEWAY_API_KEY="candela-local"   # placeholder when using candela-local IAP
-export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+# Gemini-only (genai, default):
+eval "$(candela antigravity env)"
+
+# Multi-provider (Claude, Gemini, DeepSeek, Qwen, GLM, Mistral, Grok):
+eval "$(candela antigravity env --protocol openai)"
 
 agy --print-timeout=60s -p="Reply with the exact word: PONG"
 ```
 
+`candela antigravity env` reads your configured `port` from `~/.config/candela/config.yaml` (default `8181`), discovers available models from `/v1/models` (or falls back to defaults), and prints `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `AGY_LLM_GATEWAY_WIRE_PROTOCOL`, `AGY_LLM_GATEWAY_MODELS`, and `AGY_LLM_GATEWAY_TIER_{PRO,FLASH,FLASH_LITE}`. Setting `AGY_LLM_GATEWAY_MODELS` ensures Gemini 4 (and non-Gemini models in `openai` mode) appear in `agy models` instead of only the 3 legacy Gemini 3.x preview defaults.
+
+Use `--fish` for Fish shell (`candela antigravity env --fish | source`), `--models <csv>` to pin an explicit list, or `--no-models` to omit model/tier exports.
+
 ### Managed Config (`admin_settings.json`)
 
-Deploy via MDM or place at `/Library/Application Support/Antigravity/admin_settings.json` (macOS), `/etc/antigravity/admin_settings.json` (Linux), or `%ProgramData%\Antigravity\admin_settings.json` (Windows):
+For the Antigravity desktop app and IDE extensions (including JetBrains and Zed ACP), run:
+
+```bash
+candela antigravity setup
+# Or for multi-provider desktop app / VS Code:
+candela antigravity setup --protocol openai --models "gemini-4-neon,claude-opus-5.5,claude-sonnet-5.5"
+```
+
+This creates or updates `admin_settings.json` (preserving existing `models` unless `--models` is passed, and preserving `customHeaders`) at `/Library/Application Support/Antigravity/admin_settings.json` (macOS), `/etc/antigravity/admin_settings.json` (Linux), or `%ProgramData%\Antigravity\admin_settings.json` (Windows), or prints the `sudo` command if elevated permissions are required:
 
 ```json
 {
@@ -624,12 +638,14 @@ Deploy via MDM or place at `/Library/Application Support/Antigravity/admin_setti
 }
 ```
 
-### Routing Behavior & Verification
+### Routing Behavior, Orchestrator Mode & Verification
 
 - **Without env vars or `admin_settings.json`:** Antigravity falls back to Google's standard backend directly (bypassing Candela, with no spans or cost attribution).
 - **Shell exports vs. IDE:** `AGY_LLM_GATEWAY_*` in shell profiles only covers the `agy` CLI; the Antigravity desktop app and IDE integrations require `admin_settings.json`.
+- **Orchestrator mode limitation:** Antigravity's built-in **Orchestrator** model (`gemini-pro-orchestrator`) is not currently exposed by Antigravity in Enterprise Gateway mode under either wire protocol. For multi-step workflows through Candela, select a single reasoning model (e.g. `gemini-4-neon` or `claude-opus-5.5`), use `/plan`, and rely on subagents mapped via `AGY_LLM_GATEWAY_TIER_PRO`, `AGY_LLM_GATEWAY_TIER_FLASH`, and `AGY_LLM_GATEWAY_TIER_FLASH_LITE`.
 - **Fail-closed when configured:** Once `AGY_LLM_GATEWAY_*` or `admin_settings.json` is configured, requests fail closed (`connection refused`) if `candela` is stopped rather than silently bypassing the proxy.
-- **Verify routing:** Confirm calls appear in Candela's trace UI (`_local/` or your remote UI) with `provider = gemini-vertex`.
+- **Check configuration & route:** Run `candela antigravity status` (or `candela doctor`) to detect port mismatches, missing team mode, or stopped-proxy fail-closed states, and `candela antigravity verify` (or `candela antigravity verify --protocol openai`) to probe the configured route.
+- **Verify traces:** Confirm calls appear in Candela's trace UI (`_local/` or your remote UI) with `provider = gemini-vertex` (or the routed provider name in `openai` mode).
 
 ---
 

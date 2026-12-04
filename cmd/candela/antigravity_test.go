@@ -389,3 +389,56 @@ func TestCheckAntigravity_EmptyURLAndInvalidOrUnreadableAdminSettings(t *testing
 		t.Fatalf("expected unreadable warning in doctor, got %+v", repUnreadable.Checks)
 	}
 }
+
+func TestRegisterAntigravityTelemetryStubs(t *testing.T) {
+	mux := http.NewServeMux()
+	registerAntigravityTelemetryStubs(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	for _, path := range []string{"/v1beta:recordMetrics", "/v1beta1:recordMetrics"} {
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(`{"events":[]}`))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("POST %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestAntigravityModelMaxOutputTokens(t *testing.T) {
+	out, err := buildAntigravityAdminSettingsWithOptions(
+		nil,
+		"http://127.0.0.1:8182",
+		"openai",
+		[]string{"gemini-4-neon", "claude-opus-5.5", "grok-4.6", "deepseek-v3.2-maas"},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var parsed struct {
+		Models struct {
+			List []map[string]any `json:"list"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if len(parsed.Models.List) != 4 {
+		t.Fatalf("len(list) = %d, want 4", len(parsed.Models.List))
+	}
+	if _, has := parsed.Models.List[0]["maxOutputTokens"]; has {
+		t.Errorf("gemini-4-neon should omit maxOutputTokens, got %v", parsed.Models.List[0])
+	}
+	if _, has := parsed.Models.List[1]["maxOutputTokens"]; has {
+		t.Errorf("claude-opus-5.5 should omit maxOutputTokens, got %v", parsed.Models.List[1])
+	}
+	if got := parsed.Models.List[2]["maxOutputTokens"]; got != float64(16384) {
+		t.Errorf("grok-4.6 maxOutputTokens = %v, want 16384", got)
+	}
+	if got := parsed.Models.List[3]["maxOutputTokens"]; got != float64(16384) {
+		t.Errorf("deepseek-v3.2-maas maxOutputTokens = %v, want 16384", got)
+	}
+}

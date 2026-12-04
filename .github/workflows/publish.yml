@@ -28,10 +28,11 @@ on:
   push:
     tags: ["v*"]
 
-# Cancel in-flight publishes when a new commit lands on main.
+# Cancel in-flight publishes on main when a newer commit finishes CI,
+# but never cancel version tag publishes (v*).
 concurrency:
-  group: publish-server
-  cancel-in-progress: true
+  group: publish-server-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read

@@ -1162,6 +1162,10 @@ func runForeground() {
 			}
 		})
 	}
+	// Stub Antigravity root-level telemetry calls locally so openai-mode
+	// clients don't hit UI/LB 404s or cold-start delays.
+	registerAntigravityTelemetryStubs(mux)
+
 	// Capture writer for thought_signature middleware
 	// Everything else → remote Candela server (if configured).
 	if remoteProxy != nil {

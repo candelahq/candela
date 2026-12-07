@@ -68,7 +68,16 @@ func NewUserStore(path string) (*UserStore, error) {
 		}
 	}
 
-	return NewUserStoreWithDB(db)
+	store, err := NewUserStoreWithDB(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	// User records and budgets must not be world-readable (#578).
+	storage.RestrictFilePermissions(path)
+
+	return store, nil
 }
 
 // NewUserStoreWithDB initializes the schema on an existing *sql.DB.

@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -1102,5 +1105,25 @@ func TestQueryTraces_AllFiltersSimultaneously(t *testing.T) {
 	}
 	if res.Traces[0].TraceID != "trace-target" {
 		t.Errorf("got trace %s, want trace-target", res.Traces[0].TraceID)
+	}
+}
+
+func TestNewFileStoreRestrictsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support POSIX permission bits")
+	}
+	path := filepath.Join(t.TempDir(), "spans.duckdb")
+	s, err := New(Config{Path: path})
+	if err != nil {
+		t.Fatalf("creating file store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat db file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("db file permissions = %o, want 600", got)
 	}
 }

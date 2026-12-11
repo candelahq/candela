@@ -1111,6 +1111,8 @@ func TestVertexAIUpstreamURL(t *testing.T) {
 		want   string
 	}{
 		{"global", "https://aiplatform.googleapis.com"},
+		{"us", "https://aiplatform.us.rep.googleapis.com"},
+		{"eu", "https://aiplatform.eu.rep.googleapis.com"},
 		{"us-central1", "https://us-central1-aiplatform.googleapis.com"},
 		{"europe-west4", "https://europe-west4-aiplatform.googleapis.com"},
 	}

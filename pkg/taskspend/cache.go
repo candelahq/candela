@@ -5,6 +5,7 @@ package taskspend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -16,6 +17,8 @@ import (
 
 // DefaultTTL is the default cache entry lifetime.
 const DefaultTTL = 5 * time.Second
+
+var errStaleFlight = errors.New("taskspend: stale flight invalidated")
 
 // Store is the minimal interface for reading task budgets.
 type Store interface {
@@ -41,6 +44,7 @@ type Cache struct {
 
 	mu      sync.RWMutex
 	entries map[string]*entry
+	gen     map[string]uint64
 
 	group singleflight.Group
 }
@@ -55,6 +59,7 @@ func New(store Store, ttl time.Duration) *Cache {
 		store:   store,
 		ttl:     ttl,
 		entries: make(map[string]*entry),
+		gen:     make(map[string]uint64),
 	}
 }
 
@@ -82,54 +87,83 @@ func (c *Cache) Get(ctx context.Context, taskID string) (*SpendSnapshot, error) 
 		return nil, fmt.Errorf("taskspend: task_id is required")
 	}
 
-	// Fast path: check cache under read lock.
-	c.mu.RLock()
-	if e, ok := c.entries[taskID]; ok && time.Since(e.fetchedAt) < c.ttl {
-		snap := toSnapshot(e)
-		c.mu.RUnlock()
-		return snap, nil
-	}
-	c.mu.RUnlock()
-
-	// Slow path: fetch from store, coalescing concurrent requests.
-	val, err, _ := c.group.Do(taskID, func() (interface{}, error) {
-		// Re-check cache — another goroutine in the same flight may have populated it.
+	const maxInvalidationRetries = 3
+	for attempt := 0; attempt < maxInvalidationRetries; attempt++ {
+		// Fast path: check cache under read lock.
 		c.mu.RLock()
 		if e, ok := c.entries[taskID]; ok && time.Since(e.fetchedAt) < c.ttl {
+			snap := toSnapshot(e)
 			c.mu.RUnlock()
-			return toSnapshot(e), nil
+			return snap, nil
 		}
 		c.mu.RUnlock()
 
-		budget, err := c.store.GetTaskBudget(ctx, taskID)
+		// Slow path: fetch from store, coalescing concurrent requests.
+		val, err, _ := c.group.Do(taskID, func() (interface{}, error) {
+			// Re-check cache and capture generation before calling the store.
+			c.mu.RLock()
+			if e, ok := c.entries[taskID]; ok && time.Since(e.fetchedAt) < c.ttl {
+				c.mu.RUnlock()
+				return toSnapshot(e), nil
+			}
+			flightGen := c.gen[taskID]
+			c.mu.RUnlock()
+
+			budget, err := c.store.GetTaskBudget(ctx, taskID)
+			if err != nil {
+				c.mu.RLock()
+				invalidated := c.gen[taskID] != flightGen
+				c.mu.RUnlock()
+				if invalidated {
+					return nil, errStaleFlight
+				}
+				return nil, fmt.Errorf("taskspend: fetching task budget: %w", err)
+			}
+
+			now := time.Now().UTC()
+			e := &entry{
+				budget:    budget,
+				fetchedAt: now,
+			}
+
+			c.mu.Lock()
+			if c.gen[taskID] != flightGen {
+				c.mu.Unlock()
+				return nil, errStaleFlight
+			}
+			c.entries[taskID] = e
+			c.mu.Unlock()
+
+			return toSnapshot(e), nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("taskspend: fetching task budget: %w", err)
+			if errors.Is(err, errStaleFlight) {
+				continue
+			}
+			return nil, err
 		}
 
-		now := time.Now().UTC()
-		e := &entry{
-			budget:    budget,
-			fetchedAt: now,
-		}
-
-		c.mu.Lock()
-		c.entries[taskID] = e
-		c.mu.Unlock()
-
-		return toSnapshot(e), nil
-	})
-	if err != nil {
-		return nil, err
+		return val.(*SpendSnapshot), nil
 	}
 
-	return val.(*SpendSnapshot), nil
+	// Fallback after repeated concurrent invalidations: read directly without caching.
+	budget, err := c.store.GetTaskBudget(ctx, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("taskspend: fetching task budget: %w", err)
+	}
+	return toSnapshot(&entry{
+		budget:    budget,
+		fetchedAt: time.Now().UTC(),
+	}), nil
 }
 
-// Invalidate removes a task's cached entry, forcing the next Get to
-// read through to the store.
+// Invalidate removes a task's cached entry, advances its generation to reject
+// in-flight fetches started earlier, and forgets any active singleflight call.
 func (c *Cache) Invalidate(taskID string) {
 	c.mu.Lock()
 	delete(c.entries, taskID)
+	c.gen[taskID]++
+	c.group.Forget(taskID)
 	c.mu.Unlock()
 }
 

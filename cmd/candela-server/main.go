@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"cloud.google.com/go/compute/metadata"
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"gopkg.in/yaml.v3"
 
@@ -53,6 +55,7 @@ import (
 	otlpexporter "github.com/candelahq/candela/pkg/storage/otlpexporter"
 	"github.com/candelahq/candela/pkg/storage/projectdb"
 	sqlitestore "github.com/candelahq/candela/pkg/storage/sqlite"
+	"github.com/candelahq/candela/pkg/taskbudgets"
 	"github.com/candelahq/candela/pkg/taskspend"
 )
 
@@ -113,24 +116,7 @@ type Config struct {
 			Region  string `yaml:"region"`
 			Profile string `yaml:"profile"`
 		} `yaml:"aws"`
-		VertexAI struct {
-			ProjectID string `yaml:"project_id"` // GCP project for Vertex AI
-			Region    string `yaml:"region"`     // default region (e.g. "us-central1")
-			Anthropic struct {
-				CachingMode string `yaml:"caching_mode"` // off|auto|system-only (default: auto)
-				CacheTTL    string `yaml:"cache_ttl"`    // 5m|1h (default: 5m)
-			} `yaml:"anthropic"`
-			// Deprecated fields — kept for detection only, not wired to logic.
-			// WARNING: Same YAML key names as Anthropic sub-struct fields.
-			// Safe because Anthropic is behind yaml:"anthropic". Do NOT inline it.
-			DeprecatedCachingMode   string `yaml:"caching_mode"`   // moved to anthropic.caching_mode
-			DeprecatedCacheTTL      string `yaml:"cache_ttl"`      // moved to anthropic.cache_ttl
-			DeprecatedPromptCaching *bool  `yaml:"prompt_caching"` // removed
-			// ProviderOverrides allows per-provider region and endpoint overrides.
-			// MaaS models (Mistral, DeepSeek, Qwen) have limited regional availability;
-			// this lets each provider target the correct region independently.
-			ProviderOverrides map[string]ProviderOverride `yaml:"provider_overrides"`
-		} `yaml:"vertex_ai"`
+		VertexAI VertexAIConfig `yaml:"vertex_ai"`
 	} `yaml:"proxy"`
 	Catalog CatalogConfig `yaml:"catalog"`
 	CORS    struct {
@@ -141,9 +127,10 @@ type Config struct {
 		FlushInterval string `yaml:"flush_interval"`
 	} `yaml:"worker"`
 	Auth struct {
-		DevMode                bool                 `yaml:"dev_mode"`                 // If true, skip auth validation
-		AllowedServiceAccounts []string             `yaml:"allowed_service_accounts"` // SAs allowed to proxy — deny all if empty
-		Resolvers              []auth.ResolverEntry `yaml:"resolvers"`                // Config-driven resolver chain (#764)
+		DevMode                          bool                 `yaml:"dev_mode"`                             // If true, skip auth validation
+		AllowedServiceAccounts           []string             `yaml:"allowed_service_accounts"`             // SAs allowed to proxy — deny all if empty
+		TaskBudgetAllowedServiceAccounts []string             `yaml:"task_budget_allowed_service_accounts"` // SAs allowed to create/delete task budgets — deny all if empty
+		Resolvers                        []auth.ResolverEntry `yaml:"resolvers"`                            // Config-driven resolver chain (#764)
 	} `yaml:"auth"`
 	Firestore struct {
 		Enabled    bool   `yaml:"enabled"`
@@ -205,6 +192,29 @@ type ProviderOverride struct {
 	Endpoint string `yaml:"endpoint"` // Full endpoint URL override (e.g. "https://us-central1-aiplatform.googleapis.com")
 }
 
+// VertexAIConfig holds Vertex AI regional, residency, and Flex PayGo settings.
+type VertexAIConfig struct {
+	ProjectID                string   `yaml:"project_id"`                  // GCP project for Vertex AI
+	Region                   string   `yaml:"region"`                      // default region (e.g. "us-central1", "us")
+	StrictResidency          bool     `yaml:"strict_residency"`            // Reject/clamp "global" catalog & override routes when region != "global"
+	FlexPayGoServiceAccounts []string `yaml:"flex_paygo_service_accounts"` // SAs permitted to forward Vertex Flex PayGo headers
+	FlexPayGoAllowGlobal     bool     `yaml:"flex_paygo_allow_global"`     // Allow allowlisted Flex PayGo requests to route per-request to global
+	Anthropic                struct {
+		CachingMode string `yaml:"caching_mode"` // off|auto|system-only (default: auto)
+		CacheTTL    string `yaml:"cache_ttl"`    // 5m|1h (default: 5m)
+	} `yaml:"anthropic"`
+	// Deprecated fields — kept for detection only, not wired to logic.
+	// WARNING: Same YAML key names as Anthropic sub-struct fields.
+	// Safe because Anthropic is behind yaml:"anthropic". Do NOT inline it.
+	DeprecatedCachingMode   string `yaml:"caching_mode"`   // moved to anthropic.caching_mode
+	DeprecatedCacheTTL      string `yaml:"cache_ttl"`      // moved to anthropic.cache_ttl
+	DeprecatedPromptCaching *bool  `yaml:"prompt_caching"` // removed
+	// ProviderOverrides allows per-provider region and endpoint overrides.
+	// MaaS models (Mistral, DeepSeek, Qwen) have limited regional availability;
+	// this lets each provider target the correct region independently.
+	ProviderOverrides map[string]ProviderOverride `yaml:"provider_overrides"`
+}
+
 // getProviderOverride extracts region and endpoint from provider overrides.
 // Returns the defaultRegion if no override is set or region is empty.
 func getProviderOverride(overrides map[string]ProviderOverride, provider, defaultRegion string) (region, endpoint string) {
@@ -216,6 +226,93 @@ func getProviderOverride(overrides map[string]ProviderOverride, provider, defaul
 		endpoint = ov.Endpoint
 	}
 	return
+}
+
+// resolveAnthropicCatalogModel resolves an Anthropic catalog entry, suppressing any
+// "global" catalog region override when strict residency is active on a non-global region.
+func resolveAnthropicCatalogModel(
+	ctx context.Context,
+	store catalog.ModelCatalogStore,
+	model, configuredRegion string,
+	strictResidency bool,
+) (string, string) {
+	if store == nil {
+		return "", ""
+	}
+	entry, err := store.Get(ctx, "anthropic", model)
+	if err != nil || entry == nil {
+		return "", ""
+	}
+	entryRegion := entry.Region
+	if strictResidency && !strings.EqualFold(configuredRegion, "global") && strings.EqualFold(entryRegion, "global") {
+		entryRegion = ""
+	}
+	return entry.ProviderModelID, entryRegion
+}
+
+// configureGeminiProviders configures "gemini-oai", "google", and "gemini-vertex"
+// providers to route through Vertex AI using vertexCfg.Region (or provider_overrides)
+// and ADC tokens.
+func configureGeminiProviders(allProviders []proxy.Provider, vertexCfg VertexAIConfig, tokenSource oauth2.TokenSource) {
+	projectID := vertexCfg.ProjectID
+	if projectID == "" {
+		return
+	}
+	baseRegion := vertexCfg.Region
+	if baseRegion == "" {
+		baseRegion = "us-central1"
+	}
+
+	for i, p := range allProviders {
+		if p.Name != "gemini-oai" && p.Name != "google" && p.Name != "gemini-vertex" {
+			continue
+		}
+
+		provRegion, provEndpoint := getProviderOverride(vertexCfg.ProviderOverrides, p.Name, baseRegion)
+		if vertexCfg.StrictResidency && !strings.EqualFold(baseRegion, "global") {
+			if strings.EqualFold(provRegion, "global") {
+				slog.Warn("strict_residency: clamping provider region override from global to configured region",
+					"provider", p.Name, "clamped_to", baseRegion)
+				provRegion = baseRegion
+			}
+			if provEndpoint != "" {
+				if u, err := url.Parse(provEndpoint); err == nil && strings.EqualFold(u.Hostname(), "aiplatform.googleapis.com") {
+					slog.Warn("strict_residency: ignoring global endpoint override",
+						"provider", p.Name, "clamped_to", baseRegion)
+					provEndpoint = ""
+				}
+			}
+		}
+
+		if provEndpoint != "" {
+			allProviders[i].UpstreamURL = provEndpoint
+		} else {
+			allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL(provRegion)
+		}
+
+		if p.Name == "gemini-oai" {
+			allProviders[i].PathRewriter = &proxy.VertexAIGeminiOAIPathRewriter{
+				ProjectID: projectID,
+				Region:    provRegion,
+			}
+		} else {
+			allProviders[i].PathRewriter = &proxy.VertexAIGooglePathRewriter{
+				ProjectID: projectID,
+				Region:    provRegion,
+			}
+		}
+
+		if tokenSource != nil {
+			allProviders[i].TokenSource = tokenSource
+		}
+
+		slog.Info("🔐 Gemini via Vertex AI configured",
+			"provider", p.Name,
+			"project", projectID,
+			"region", provRegion,
+			"endpoint_override", provEndpoint != "",
+			"adc", tokenSource != nil)
+	}
 }
 
 // buildCustomProviders converts ProviderConfig entries into proxy.Provider
@@ -622,13 +719,21 @@ func main() {
 		"project", projectPath,
 		"catalog", catalogPath)
 
-	// ── Task Spend API ──────────────────────────────────────────────────
+	// ── Task Spend & Task Budgets API ──────────────────────────────────
 	var spendCache *taskspend.Cache
 	if userStore != nil {
 		spendCache = taskspend.New(userStore, taskspend.DefaultTTL)
 		// NOTE: StartEvictor deferred to after signal.NotifyContext (#782).
 		mux.HandleFunc("/api/v1/task-spend/", taskspend.Handler(spendCache, userStore))
 		slog.Info("task spend API registered", "path", "/api/v1/task-spend/{taskID}")
+
+		taskBudgetSAAllowlist := auth.NewServiceAccountAllowlist(cfg.Auth.TaskBudgetAllowedServiceAccounts)
+		tbHandler := taskbudgets.Handler(userStore, userStore, taskBudgetSAAllowlist, spendCache)
+		mux.HandleFunc("/api/v1/task-budgets", tbHandler)
+		mux.HandleFunc("/api/v1/task-budgets/", tbHandler)
+		slog.Info("task budgets API registered",
+			"paths", []string{"/api/v1/task-budgets", "/api/v1/task-budgets/{taskID}"},
+			"allowlisted_sas", taskBudgetSAAllowlist.Len())
 
 		// ── Model Limits API (#721) + Budget Forecast API (#719) ──────
 		mlHandler := modellimits.Handler(userStore, userStore)
@@ -685,13 +790,12 @@ func main() {
 				"error", adcErr)
 		}
 
-		// NOTE: Gemini/Google providers are configured below to use the Vertex AI
-		// global endpoint. This avoids regional model availability issues
-		// and natively accepts ADC OAuth2 tokens.
+		// Gemini/Google and Anthropic providers route through the configured Vertex AI
+		// region (cfg.Proxy.VertexAI.Region) and authenticate via ADC OAuth2 tokens.
 
 		// Attach FormatTranslator + PathRewriter + ADC to Anthropic providers
-		// when Vertex AI is configured. Anthropic routes through regional
-		// Vertex AI publisher endpoints (rawPredict/streamRawPredict).
+		// when Vertex AI is configured. Anthropic routes through Vertex AI publisher
+		// endpoints (rawPredict/streamRawPredict).
 		if cfg.Proxy.VertexAI.ProjectID != "" {
 			region := cfg.Proxy.VertexAI.Region // guaranteed non-empty by loadConfig()
 
@@ -703,11 +807,7 @@ func main() {
 						ProjectID: cfg.Proxy.VertexAI.ProjectID,
 						Region:    region,
 						ModelResolver: func(model string) (string, string) {
-							entry, err := catalogStore.Get(context.Background(), "anthropic", model)
-							if err != nil || entry == nil {
-								return "", ""
-							}
-							return entry.ProviderModelID, entry.Region
+							return resolveAnthropicCatalogModel(context.Background(), catalogStore, model, region, cfg.Proxy.VertexAI.StrictResidency)
 						},
 					}
 					if tokenSource != nil {
@@ -746,64 +846,12 @@ func main() {
 			}
 		}
 
-		// Configure Gemini providers — these route through Vertex AI's
-		// global OpenAI-compatible endpoint (aiplatform.googleapis.com with
-		// locations/global). This accepts ADC OAuth2 tokens and avoids
-		// regional model availability issues.
+		// Configure Gemini providers — route through the configured Vertex AI
+		// region (or provider_overrides) with ADC OAuth2 tokens.
 		// Requires a ProjectID for the endpoint path.
 		geminiProjectID := cfg.Proxy.VertexAI.ProjectID
 		if geminiProjectID != "" {
-			for i, p := range allProviders {
-				switch p.Name {
-				case "gemini-oai":
-					// OpenAI-compatible endpoint via Vertex AI global.
-					// Path: /v1/projects/{project}/locations/global/endpoints/openapi/chat/completions
-					// Model names require "google/" prefix (injected by handleProxy).
-					allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL("global")
-					allProviders[i].PathRewriter = &proxy.VertexAIGeminiOAIPathRewriter{
-						ProjectID: geminiProjectID,
-						Region:    "global",
-					}
-					if tokenSource != nil {
-						allProviders[i].TokenSource = tokenSource
-					}
-					slog.Info("🔐 Gemini-OAI via Vertex AI global endpoint configured",
-						"provider", p.Name,
-						"project", geminiProjectID,
-						"adc", tokenSource != nil)
-
-				case "google":
-					// Native Gemini endpoint via Vertex AI global.
-					allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL("global")
-					allProviders[i].PathRewriter = &proxy.VertexAIGooglePathRewriter{
-						ProjectID: geminiProjectID,
-						Region:    "global",
-					}
-					if tokenSource != nil {
-						allProviders[i].TokenSource = tokenSource
-					}
-					slog.Info("🔐 Google native via Vertex AI global endpoint configured",
-						"provider", p.Name,
-						"project", geminiProjectID,
-						"adc", tokenSource != nil)
-
-				case "gemini-vertex":
-					// Native Gemini API via Vertex AI publisher endpoint.
-					// Same as "google" but with an explicit name for clarity.
-					allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL("global")
-					allProviders[i].PathRewriter = &proxy.VertexAIGooglePathRewriter{
-						ProjectID: geminiProjectID,
-						Region:    "global",
-					}
-					if tokenSource != nil {
-						allProviders[i].TokenSource = tokenSource
-					}
-					slog.Info("🔐 Gemini-Vertex native via Vertex AI configured",
-						"provider", p.Name,
-						"project", geminiProjectID,
-						"adc", tokenSource != nil)
-				}
-			}
+			configureGeminiProviders(allProviders, cfg.Proxy.VertexAI, tokenSource)
 		} else {
 			// Without a project ID, Vertex AI providers can't route.
 			// Remove them from allProviders to prevent broken defaults.
@@ -913,6 +961,7 @@ func main() {
 		}
 
 		if len(activeProviders) > 0 {
+			flexPayGoAllowlist := auth.NewServiceAccountAllowlist(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts)
 			llmProxy, err = proxy.New(proxy.Config{
 				Providers:           activeProviders,
 				ProjectID:           cfg.Proxy.ProjectID,
@@ -926,7 +975,7 @@ func main() {
 				MaxContentLen:       cfg.Proxy.MaxContentLen,
 				MaxRequestBodyBytes: cfg.Proxy.MaxRequestBodyBytes,
 				PassthroughHeaders:  cfg.Proxy.PassthroughHeaders,
-			}, proc, calc)
+			}, proc, calc, proxy.WithFlexPayGoPolicy(flexPayGoAllowlist, cfg.Proxy.VertexAI.FlexPayGoAllowGlobal))
 			if err != nil {
 				slog.Error("invalid proxy configuration", "error", err)
 				os.Exit(1)
@@ -1424,11 +1473,27 @@ func parseConfig(data []byte) (*Config, error) {
 	if cfg.Proxy.VertexAI.Region == "" {
 		cfg.Proxy.VertexAI.Region = "us-central1"
 	}
+	if env := os.Getenv("CANDELA_VERTEX_STRICT_RESIDENCY"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.Proxy.VertexAI.StrictResidency = val
+		}
+	}
+	if env := os.Getenv("CANDELA_FLEX_PAYGO_SERVICE_ACCOUNTS"); env != "" {
+		cfg.Proxy.VertexAI.FlexPayGoServiceAccounts = append(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts, splitCommaTrimmed(env)...)
+	}
+	if env := os.Getenv("CANDELA_FLEX_PAYGO_ALLOW_GLOBAL"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.Proxy.VertexAI.FlexPayGoAllowGlobal = val
+		}
+	}
 
 	// Auth: allowed service accounts — env var override (comma-separated).
 	// This lets Terraform / Cloud Run inject SAs without a config.yaml mount.
 	if env := os.Getenv("CANDELA_ALLOWED_SERVICE_ACCOUNTS"); env != "" {
 		cfg.Auth.AllowedServiceAccounts = append(cfg.Auth.AllowedServiceAccounts, splitCommaTrimmed(env)...)
+	}
+	if env := os.Getenv("CANDELA_TASK_BUDGET_ALLOWED_SERVICE_ACCOUNTS"); env != "" {
+		cfg.Auth.TaskBudgetAllowedServiceAccounts = append(cfg.Auth.TaskBudgetAllowedServiceAccounts, splitCommaTrimmed(env)...)
 	}
 
 	// Proxy hardening overrides — env vars for containerized / Cloud Run deployments.
@@ -1514,8 +1579,13 @@ func logEffectiveConfig(cfg *Config) {
 		"storage.backend", cfg.Storage.Backend,
 		"proxy.enabled", cfg.Proxy.Enabled,
 		"proxy.project_id", cfg.Proxy.ProjectID,
+		"proxy.vertex_ai.region", cfg.Proxy.VertexAI.Region,
+		"proxy.vertex_ai.strict_residency", cfg.Proxy.VertexAI.StrictResidency,
+		"proxy.vertex_ai.flex_paygo_allow_global", cfg.Proxy.VertexAI.FlexPayGoAllowGlobal,
+		"proxy.vertex_ai.flex_paygo_sas", len(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts),
 		"catalog.backend", cfg.Catalog.Backend,
 		"auth.mode", authMode,
+		"auth.task_budget_allowed_sas", len(cfg.Auth.TaskBudgetAllowedServiceAccounts),
 		"budget.timezone", cfg.Budget.Timezone,
 		"cors.allowed_origins", cfg.CORS.AllowedOrigins,
 		"notifications.slack", slackStatus,

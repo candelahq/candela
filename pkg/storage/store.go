@@ -19,6 +19,10 @@ import (
 // Store implementations should return this (or wrap it) for "not found" cases.
 var ErrNotFound = errors.New("not found")
 
+// ErrAlreadyExists indicates that a resource already exists (conflict).
+// Store implementations should return this (or wrap it) for duplicate creation cases.
+var ErrAlreadyExists = errors.New("already exists")
+
 // userScopeKey is the context key for the current user's ID used for trace scoping.
 type userScopeKey struct{}
 

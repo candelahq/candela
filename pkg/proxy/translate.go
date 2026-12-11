@@ -14,12 +14,19 @@ import (
 
 // VertexAIUpstreamURL returns the correct upstream URL for a Vertex AI region.
 // The global endpoint uses "https://aiplatform.googleapis.com" (no region prefix),
-// while regional endpoints use "https://{region}-aiplatform.googleapis.com".
+// multi-region endpoints ("us", "eu") use "https://aiplatform.{region}.rep.googleapis.com",
+// and single-region endpoints use "https://{region}-aiplatform.googleapis.com".
 func VertexAIUpstreamURL(region string) string {
-	if region == "global" {
+	switch region {
+	case "global":
 		return "https://aiplatform.googleapis.com"
+	case "us":
+		return "https://aiplatform.us.rep.googleapis.com"
+	case "eu":
+		return "https://aiplatform.eu.rep.googleapis.com"
+	default:
+		return fmt.Sprintf("https://%s-aiplatform.googleapis.com", region)
 	}
-	return fmt.Sprintf("https://%s-aiplatform.googleapis.com", region)
 }
 
 // dateVersionRe matches a trailing date suffix like "-20250514" at the end of a model name.

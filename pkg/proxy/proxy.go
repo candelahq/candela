@@ -346,8 +346,31 @@ type Proxy struct {
 	// Maximum incoming request body size in bytes (default: DefaultMaxRequestBodyBytes).
 	maxRequestBodyBytes int64
 
+	// SA-gated Flex PayGo routing policy for Vertex AI Gemini providers.
+	flexPayGoAllowlist   *auth.ServiceAccountAllowlist
+	flexPayGoAllowGlobal bool
+
 	// Additional canonicalized request headers forwarded upstream.
 	passthroughHeaders []string
+}
+
+const (
+	flexPayGoRequestTypeHeader       = "X-Vertex-AI-LLM-Request-Type"
+	flexPayGoSharedRequestTypeHeader = "X-Vertex-AI-LLM-Shared-Request-Type"
+	flexPayGoSharedValue             = "shared"
+	flexPayGoFlexValue               = "flex"
+)
+
+// Option configures optional policies on a Proxy instance.
+type Option func(*Proxy)
+
+// WithFlexPayGoPolicy restricts Vertex AI Flex PayGo header forwarding and
+// optional per-request global endpoint routing to service accounts on allowlist.
+func WithFlexPayGoPolicy(allowlist *auth.ServiceAccountAllowlist, allowGlobal bool) Option {
+	return func(p *Proxy) {
+		p.flexPayGoAllowlist = allowlist
+		p.flexPayGoAllowGlobal = allowGlobal
+	}
 }
 
 // Config holds proxy configuration.
@@ -474,7 +497,7 @@ func newUpstreamHTTPClient(cfg Config) *http.Client {
 }
 
 // New creates a new LLM proxy.
-func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator) (*Proxy, error) {
+func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator, opts ...Option) (*Proxy, error) {
 	providers := make(map[string]Provider)
 	breakers := make(map[string]*CircuitBreaker)
 	cbCfg := DefaultCircuitBreakerConfig()
@@ -542,6 +565,12 @@ func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator) (*Proxy
 	// Wire catalog store for access gate lookups.
 	p.catalog = cfg.Catalog
 
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+
 	return p, nil
 }
 
@@ -586,6 +615,20 @@ func (p *Proxy) SetSpendOutbox(o *spendoutbox.Outbox) {
 // with no budget will be auto-provisioned with this daily limit (#608).
 func (p *Proxy) SetSADefaultBudget(usd float64) {
 	p.saDefaultBudgetUSD = usd
+}
+
+// SetFlexPayGoPolicy configures the SA-gated Flex PayGo forwarding and routing policy.
+func (p *Proxy) SetFlexPayGoPolicy(allowlist *auth.ServiceAccountAllowlist, allowGlobal bool) {
+	p.setupMu.Lock()
+	defer p.setupMu.Unlock()
+	p.flexPayGoAllowlist = allowlist
+	p.flexPayGoAllowGlobal = allowGlobal
+}
+
+func (p *Proxy) flexPayGoPolicy() (*auth.ServiceAccountAllowlist, bool) {
+	p.setupMu.RLock()
+	defer p.setupMu.RUnlock()
+	return p.flexPayGoAllowlist, p.flexPayGoAllowGlobal
 }
 
 // effectiveLimits returns the merged per-model daily spend limits for a user.
@@ -1752,8 +1795,14 @@ skipBudget:
 				upstreamBody = injectStreamUsageOption(activeProvName, upstreamBody)
 			}
 
+			effectiveUpstreamURL, effectiveUpstreamPath, applyFlex := p.resolveFlexPayGoForAttempt(
+				r, caller, attemptProvider, upstreamPath2, requestID,
+			)
+			activeProvider.UpstreamURL = effectiveUpstreamURL
+			upstreamPath2 = effectiveUpstreamPath
+
 			// Build the upstream request.
-			upstreamURL := attemptProvider.UpstreamURL + upstreamPath2
+			upstreamURL := effectiveUpstreamURL + upstreamPath2
 			managedAuth := attemptProvider.TokenSource != nil || attemptProvider.RequestSigner != nil
 			if q := sanitizedQuery(r.URL.RawQuery, managedAuth); q != "" {
 				upstreamURL += "?" + q
@@ -1769,6 +1818,10 @@ skipBudget:
 
 			// Forward headers.
 			forwardHeaders(r, upstreamReq, activeProvName, attemptProvider.TokenSource != nil || attemptProvider.RequestSigner != nil || attemptProvider.APIKey != "", p.passthroughHeaders...)
+			if applyFlex {
+				upstreamReq.Header.Set(flexPayGoRequestTypeHeader, flexPayGoSharedValue)
+				upstreamReq.Header.Set(flexPayGoSharedRequestTypeHeader, flexPayGoFlexValue)
+			}
 
 			// Pre-generate span ID for traceparent.
 			proxySpanID = GenerateSpanID()
@@ -2662,9 +2715,13 @@ func (p *Proxy) buildSpan(ctx context.Context, params spanParams) {
 		p.submitter.SubmitBatch([]storage.Span{span})
 	}
 
-	slog.Debug("proxied LLM call",
+	slog.Info("proxy request completed",
 		"provider", params.provider.Name,
 		"model", params.model,
+		"prompt_tokens", params.promptTokens,
+		"cache_read_tokens", params.cacheTokens.CacheReadTokens,
+		"cache_creation_tokens", params.cacheTokens.CacheCreationTokens,
+		"output_tokens", params.outputTokens,
 		"tokens", totalTokens,
 		"cost_usd", cost,
 		"latency", params.endTime.Sub(params.startTime),
@@ -2875,23 +2932,25 @@ func (p *Proxy) MaxRequestBodyBytes() int64 {
 // --- Header forwarding ---
 
 var blockedPassthroughHeaders = map[string]bool{
-	"Authorization":       true,
-	"Proxy-Authorization": true,
-	"Cookie":              true,
-	"Set-Cookie":          true,
-	"X-Api-Key":           true,
-	"X-Goog-Api-Key":      true,
-	"Host":                true,
-	"Connection":          true,
-	"Proxy-Connection":    true,
-	"Keep-Alive":          true,
-	"Proxy-Authenticate":  true,
-	"Te":                  true,
-	"Trailer":             true,
-	"Transfer-Encoding":   true,
-	"Upgrade":             true,
-	"Content-Length":      true,
-	"Traceparent":         true,
+	"Authorization":                       true,
+	"Proxy-Authorization":                 true,
+	"Cookie":                              true,
+	"Set-Cookie":                          true,
+	"X-Api-Key":                           true,
+	"X-Goog-Api-Key":                      true,
+	"Host":                                true,
+	"Connection":                          true,
+	"Proxy-Connection":                    true,
+	"Keep-Alive":                          true,
+	"Proxy-Authenticate":                  true,
+	"Te":                                  true,
+	"Trailer":                             true,
+	"Transfer-Encoding":                   true,
+	"Upgrade":                             true,
+	"Content-Length":                      true,
+	"Traceparent":                         true,
+	"X-Vertex-Ai-Llm-Request-Type":        true,
+	"X-Vertex-Ai-Llm-Shared-Request-Type": true,
 }
 
 func isBlockedPassthroughHeader(name string) bool {
@@ -3169,4 +3228,121 @@ func pricingProvider(provider string) string {
 // not receive automatic SA treatment.
 func isServiceAccountID(id string) bool {
 	return strings.HasSuffix(id, ".iam.gserviceaccount.com")
+}
+
+func isVertexGeminiProvider(name string) bool {
+	return name == "google" || name == "gemini-vertex" || name == "gemini-oai"
+}
+
+func (p *Proxy) resolveFlexPayGoForAttempt(
+	r *http.Request,
+	caller *auth.Identity,
+	provider Provider,
+	upstreamPath string,
+	requestID string,
+) (string, string, bool) {
+	if !isVertexGeminiProvider(provider.Name) {
+		return provider.UpstreamURL, upstreamPath, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get(flexPayGoSharedRequestTypeHeader)), flexPayGoFlexValue) {
+		return provider.UpstreamURL, upstreamPath, false
+	}
+
+	flexAllowlist, allowGlobal := p.flexPayGoPolicy()
+	if caller == nil {
+		slog.Warn("flex paygo requested without caller identity; using standard paygo",
+			"provider", provider.Name, "request_id", requestID)
+		return provider.UpstreamURL, upstreamPath, false
+	}
+
+	saEmail := strings.ToLower(strings.TrimSpace(caller.EffectiveID()))
+	if !strings.HasSuffix(saEmail, ".gserviceaccount.com") || flexAllowlist == nil || !flexAllowlist.IsAllowed(saEmail) {
+		slog.Warn("flex paygo requested by non-allowlisted caller; using standard paygo",
+			"provider", provider.Name, "is_sa", isServiceAccountID(saEmail), "request_id", requestID)
+		return provider.UpstreamURL, upstreamPath, false
+	}
+
+	alreadyGlobal := isGlobalVertexTarget(provider.UpstreamURL, upstreamPath)
+	if !allowGlobal && !alreadyGlobal {
+		slog.Warn("flex paygo requested on non-global endpoint with flex_paygo_allow_global=false; using standard paygo",
+			"provider", provider.Name, "sa_id", saEmail, "request_id", requestID)
+		return provider.UpstreamURL, upstreamPath, false
+	}
+
+	effectiveURL := provider.UpstreamURL
+	effectivePath := upstreamPath
+	if allowGlobal {
+		effectivePath = rewriteVertexLocationToGlobal(effectivePath)
+		effectiveURL = rewriteVertexUpstreamToGlobal(effectiveURL)
+	}
+	return effectiveURL, effectivePath, true
+}
+
+func isVertexRegionalOrMultiRegionHost(hostname string) bool {
+	h := strings.ToLower(hostname)
+	if h == "" || h == "aiplatform.googleapis.com" {
+		return false
+	}
+	if strings.HasSuffix(h, "-aiplatform.googleapis.com") {
+		return true
+	}
+	return strings.HasPrefix(h, "aiplatform.") && strings.HasSuffix(h, ".rep.googleapis.com")
+}
+
+func hasNonGlobalLocationSegment(path string) bool {
+	const marker = "/locations/"
+	idx := strings.Index(path, marker)
+	if idx == -1 {
+		return false
+	}
+	afterMarker := path[idx+len(marker):]
+	if slash := strings.IndexByte(afterMarker, '/'); slash != -1 {
+		afterMarker = afterMarker[:slash]
+	}
+	return afterMarker != "" && afterMarker != "global"
+}
+
+func isGlobalVertexTarget(upstreamURL, upstreamPath string) bool {
+	if u, err := url.Parse(upstreamURL); err == nil {
+		host := strings.ToLower(u.Hostname())
+		if isVertexRegionalOrMultiRegionHost(host) {
+			return false
+		}
+		if host == "aiplatform.googleapis.com" {
+			return !hasNonGlobalLocationSegment(upstreamPath)
+		}
+	}
+	return strings.Contains(upstreamPath, "/locations/global/")
+}
+
+func rewriteVertexLocationToGlobal(path string) string {
+	const marker = "/locations/"
+	idx := strings.Index(path, marker)
+	if idx == -1 {
+		return path
+	}
+	afterMarker := idx + len(marker)
+	slash := strings.IndexByte(path[afterMarker:], '/')
+	if slash == -1 {
+		if path[afterMarker:] == "" || path[afterMarker:] == "global" {
+			return path
+		}
+		return path[:afterMarker] + "global"
+	}
+	if path[afterMarker:afterMarker+slash] == "global" {
+		return path
+	}
+	return path[:afterMarker] + "global" + path[afterMarker+slash:]
+}
+
+func rewriteVertexUpstreamToGlobal(upstreamURL string) string {
+	u, err := url.Parse(upstreamURL)
+	if err != nil {
+		return upstreamURL
+	}
+	if !isVertexRegionalOrMultiRegionHost(u.Hostname()) {
+		return upstreamURL
+	}
+	u.Host = "aiplatform.googleapis.com"
+	return u.String()
 }

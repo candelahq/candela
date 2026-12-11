@@ -13,14 +13,18 @@ To use the proxy, update your LLM client's `base_url` (or `api_base`).
 
 ### 2. Google Gemini (Native API)
 - **Endpoint**: `http://localhost:8181/proxy/google/`
-- **Upstream**: `https://generativelanguage.googleapis.com`
-- **Auth**: API Key (usually in query param `?key=...`).
+- **Upstream**:
+  - Server (`candela-server` with `proxy.vertex_ai.project_id`): routes through the configured Vertex AI `proxy.vertex_ai.region` (`https://{REGION}-aiplatform.googleapis.com`, or `https://aiplatform.{REGION}.rep.googleapis.com` for `"us"` / `"eu"` multi-region). Requires `vertex_ai.project_id` and automatic GCP ADC OAuth2 tokens (`candela-server` disables `/proxy/google/` when `vertex_ai.project_id` is empty).
+  - Local CLI API-key passthrough (`cmd/candela` with provider `gemini-direct`): routes directly to `https://generativelanguage.googleapis.com` using the client's API key (`?key=...`, no ADC required).
+- **Auth**: Automatic GCP ADC via Vertex AI (`candela-server`), or client API key (`?key=...`) via `gemini-direct` in `cmd/candela`.
 
 ### 3. Gemini via OpenAI-Compatible API
 For clients that speak OpenAI format (like **Zed**).
 - **Endpoint**: `http://localhost:8181/proxy/gemini-oai/v1`
-- **Upstream**: `https://generativelanguage.googleapis.com/v1beta/openai`
-- **Auth**: API Key via `Authorization: Bearer YOUR_GEMINI_KEY` header.
+- **Upstream**:
+  - Server (`candela-server` with `proxy.vertex_ai.project_id`): routes through Vertex AI's OpenAI-compatible endpoint in `proxy.vertex_ai.region` (`/v1/projects/{PROJECT}/locations/{REGION}/endpoints/openapi/chat/completions`).
+  - Local CLI (`cmd/candela` with provider `google` or `gemini`): maps to `gemini-oai` (`https://generativelanguage.googleapis.com/v1beta/openai`).
+- **Auth**: Automatic GCP ADC OAuth2 tokens (both `candela-server` and `cmd/candela` `google`/`gemini` mode require a configured GCP project and ADC; an API key alone does not enable `gemini-oai` — use `gemini-direct` above for native API-key passthrough).
 - **Models**: `gemini-2.5-pro`, `gemini-2.5-flash`, etc.
 
 ### 4. Anthropic (via Vertex AI)

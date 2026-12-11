@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -281,9 +282,11 @@ func TestUserStore_TaskBudgets(t *testing.T) {
 		t.Fatalf("CreateTaskBudget failed: %v", err)
 	}
 
-	// Duplicate creation fails
+	// Duplicate creation fails with ErrAlreadyExists
 	if err := s.CreateTaskBudget(ctx, tb); err == nil {
 		t.Fatal("expected error on duplicate task budget, got nil")
+	} else if !errors.Is(err, storage.ErrAlreadyExists) {
+		t.Fatalf("expected storage.ErrAlreadyExists, got %v", err)
 	}
 
 	got, err := s.GetTaskBudget(ctx, "job-999")

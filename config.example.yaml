@@ -37,12 +37,16 @@ proxy:
   #   - X-Team-Id
   #   - X-Cost-Center
 
-  # Vertex AI configuration (required for Anthropic proxy).
+  # Vertex AI configuration (required for Anthropic and Vertex Gemini proxies).
   # Set your GCP project and region. Auth is automatic via ADC
   # (run: candela auth login).
   vertex_ai:
     project_id: "your-gcp-project-id"
-    region: "us-east5"      # Vertex AI region (Claude available here)
+    region: "us-east5"      # Default Vertex AI region (e.g. "us-central1", "us", "us-east5"). Env: CANDELA_VERTEX_REGION
+    # strict_residency: false              # Clamp "global" catalog/override routes to configured region. Env: CANDELA_VERTEX_STRICT_RESIDENCY
+    # flex_paygo_allow_global: false       # Allow allowlisted Flex PayGo SAs to route per-request to global. Env: CANDELA_FLEX_PAYGO_ALLOW_GLOBAL
+    # flex_paygo_service_accounts:         # SAs allowed to send Flex PayGo headers. Env: CANDELA_FLEX_PAYGO_SERVICE_ACCOUNTS
+    #   - "wiki-worker@your-project.iam.gserviceaccount.com"
     anthropic:
       caching_mode: auto    # off | auto | system-only — injects cache_control for Anthropic prompt caching (~10x cost reduction)
       cache_ttl: 5m         # 5m (default, 1.25x write cost) or 1h (2x write cost, ideal for long coding sessions)
@@ -192,6 +196,12 @@ auth:
   # (see service_accounts.default_daily_budget_usd below).
   # allowed_service_accounts:
   #   - "candela-ci@my-project.iam.gserviceaccount.com"
+  #
+  # Service accounts permitted to create/delete per-task budgets via
+  # POST/DELETE /api/v1/task-budgets. Deny-by-default; never falls back to
+  # allowed_service_accounts. Env override: CANDELA_TASK_BUDGET_ALLOWED_SERVICE_ACCOUNTS.
+  # task_budget_allowed_service_accounts:
+  #   - "factory-worker@my-project.iam.gserviceaccount.com"
 
 # Service account budget defaults (#608).
 # SAs without an explicit budget are auto-provisioned with this daily limit.

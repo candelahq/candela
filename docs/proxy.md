@@ -13,14 +13,18 @@ To use the proxy, update your LLM client's `base_url` (or `api_base`).
 
 ### 2. Google Gemini (Native API)
 - **Endpoint**: `http://localhost:8181/proxy/google/`
-- **Upstream**: `https://generativelanguage.googleapis.com`
-- **Auth**: API Key (usually in query param `?key=...`).
+- **Upstream**:
+  - Standalone / local without Vertex AI config: `https://generativelanguage.googleapis.com`
+  - Server with `proxy.vertex_ai.project_id`: routes through the configured Vertex AI `proxy.vertex_ai.region` (`https://{REGION}-aiplatform.googleapis.com`, or `https://aiplatform.{REGION}.rep.googleapis.com` for `"us"` / `"eu"` multi-region) using ADC OAuth2 tokens.
+- **Auth**: API Key when standalone (`?key=...`), or automatic GCP ADC when routed through Vertex AI.
 
 ### 3. Gemini via OpenAI-Compatible API
 For clients that speak OpenAI format (like **Zed**).
 - **Endpoint**: `http://localhost:8181/proxy/gemini-oai/v1`
-- **Upstream**: `https://generativelanguage.googleapis.com/v1beta/openai`
-- **Auth**: API Key via `Authorization: Bearer YOUR_GEMINI_KEY` header.
+- **Upstream**:
+  - Standalone / local without Vertex AI config: `https://generativelanguage.googleapis.com/v1beta/openai`
+  - Server with `proxy.vertex_ai.project_id`: routes through Vertex AI's OpenAI-compatible endpoint in `proxy.vertex_ai.region` (`/v1/projects/{PROJECT}/locations/{REGION}/endpoints/openapi/chat/completions`) using ADC OAuth2 tokens.
+- **Auth**: API Key when standalone, or automatic GCP ADC when routed through Vertex AI.
 - **Models**: `gemini-2.5-pro`, `gemini-2.5-flash`, etc.
 
 ### 4. Anthropic (via Vertex AI)

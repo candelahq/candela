@@ -1298,7 +1298,7 @@ func (s *UserStore) CreateTaskBudget(ctx context.Context, budget *storage.TaskBu
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "PRIMARY KEY") {
-			return fmt.Errorf("sqlite: task budget already exists: %s", budget.TaskID)
+			return fmt.Errorf("sqlite: %w: task budget %s", storage.ErrAlreadyExists, budget.TaskID)
 		}
 		return fmt.Errorf("sqlite: creating task budget: %w", err)
 	}

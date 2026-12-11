@@ -45,12 +45,21 @@ func (s *Store) CreateTaskBudget(ctx context.Context, budget *storage.TaskBudget
 		"expires_at": budget.ExpiresAt,
 	})
 	if err != nil {
-		if status.Code(err) == codes.AlreadyExists {
-			return fmt.Errorf("firestoredb: CreateTaskBudget: budget already exists for task %q", budget.TaskID)
-		}
-		return fmt.Errorf("firestoredb: CreateTaskBudget: %w", err)
+		return classifyCreateTaskBudgetError(err, budget.TaskID)
 	}
 	return nil
+}
+
+// classifyCreateTaskBudgetError translates Firestore gRPC errors from CreateTaskBudget
+// into storage-level sentinel errors where applicable.
+func classifyCreateTaskBudgetError(err error, taskID string) error {
+	if err == nil {
+		return nil
+	}
+	if status.Code(err) == codes.AlreadyExists {
+		return fmt.Errorf("firestoredb: CreateTaskBudget: %w: budget already exists for task %q", storage.ErrAlreadyExists, taskID)
+	}
+	return fmt.Errorf("firestoredb: CreateTaskBudget: %w", err)
 }
 
 // GetTaskBudget returns the task budget for a given task ID.

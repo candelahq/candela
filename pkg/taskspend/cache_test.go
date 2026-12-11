@@ -2,7 +2,9 @@ package taskspend
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -327,4 +329,149 @@ func (s *slowStore) GetTaskBudget(_ context.Context, _ string) (*billing.TaskBud
 	}
 	b := *s.budget
 	return &b, nil
+}
+
+type raceStore struct {
+	mu           sync.Mutex
+	calls        int
+	call1Started chan struct{}
+	releaseCall1 chan struct{}
+	budget       *billing.TaskBudget
+	err          error
+}
+
+func (r *raceStore) GetTaskBudget(_ context.Context, _ string) (*billing.TaskBudget, error) {
+	r.mu.Lock()
+	r.calls++
+	callNum := r.calls
+	b := r.budget
+	err := r.err
+	r.mu.Unlock()
+
+	if callNum == 1 {
+		close(r.call1Started)
+		<-r.releaseCall1
+		// Call 1 simulates reading the old budget before deletion.
+		return &billing.TaskBudget{
+			TaskID:   "job-race",
+			UserID:   "owner@azra.ai",
+			LimitUSD: 10.0,
+		}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, storage.ErrNotFound
+	}
+	cp := *b
+	return &cp, nil
+}
+
+func TestCache_InvalidateDuringInFlightGet_DoesNotResurrect(t *testing.T) {
+	store := &raceStore{
+		call1Started: make(chan struct{}),
+		releaseCall1: make(chan struct{}),
+		err:          storage.ErrNotFound,
+	}
+	c := New(store, 5*time.Second)
+
+	type res struct {
+		snap *SpendSnapshot
+		err  error
+	}
+	call1Done := make(chan res, 1)
+	go func() {
+		snap, err := c.Get(context.Background(), "job-race")
+		call1Done <- res{snap: snap, err: err}
+	}()
+
+	// Wait until call #1 is blocked in store.GetTaskBudget.
+	<-store.call1Started
+
+	// Simulate deletion + Invalidate while call #1 is in flight.
+	c.Invalidate("job-race")
+
+	// A read started after Invalidate must NOT join call #1's singleflight and must see ErrNotFound immediately.
+	snapAfter, errAfter := c.Get(context.Background(), "job-race")
+	if !errors.Is(errAfter, storage.ErrNotFound) {
+		t.Fatalf("post-invalidate Get = (%+v, %v), want storage.ErrNotFound", snapAfter, errAfter)
+	}
+
+	// Unblock stale call #1; it must not cache the pre-invalidation deleted budget.
+	close(store.releaseCall1)
+	r1 := <-call1Done
+	if !errors.Is(r1.err, storage.ErrNotFound) {
+		t.Fatalf("stale call #1 Get after retry = (%+v, %v), want storage.ErrNotFound", r1.snap, r1.err)
+	}
+
+	if gotLen := c.Len(); gotLen != 0 {
+		t.Fatalf("cache Len() = %d, want 0 (deleted entry must not be resurrected)", gotLen)
+	}
+
+	// Subsequent read must still report ErrNotFound.
+	if _, err := c.Get(context.Background(), "job-race"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("subsequent Get err = %v, want storage.ErrNotFound", err)
+	}
+}
+
+func TestCache_InvalidateDuringInFlightGet_PreservesPostInvalidateCaching(t *testing.T) {
+	store := &raceStore{
+		call1Started: make(chan struct{}),
+		releaseCall1: make(chan struct{}),
+		budget: &billing.TaskBudget{
+			TaskID:   "job-race",
+			UserID:   "owner@azra.ai",
+			LimitUSD: 25.0,
+		},
+	}
+	c := New(store, 5*time.Second)
+
+	call1Done := make(chan *SpendSnapshot, 1)
+	go func() {
+		snap, err := c.Get(context.Background(), "job-race")
+		if err != nil {
+			t.Errorf("call #1 failed: %v", err)
+		}
+		call1Done <- snap
+	}()
+
+	<-store.call1Started
+	c.Invalidate("job-race")
+
+	// Post-invalidate read fetches and caches the new $25 budget.
+	snapFresh, err := c.Get(context.Background(), "job-race")
+	if err != nil {
+		t.Fatalf("fresh Get failed: %v", err)
+	}
+	if snapFresh.LimitUSD != 25.0 {
+		t.Fatalf("fresh LimitUSD = %v, want 25.0", snapFresh.LimitUSD)
+	}
+
+	// Unblock stale call #1 ($10); it must not overwrite the fresh $25 cache entry.
+	close(store.releaseCall1)
+	snap1 := <-call1Done
+	if snap1 == nil || snap1.LimitUSD != 25.0 {
+		t.Fatalf("call #1 retried snap = %+v, want LimitUSD 25.0", snap1)
+	}
+
+	store.mu.Lock()
+	callsBeforeHit := store.calls
+	store.mu.Unlock()
+
+	snapCached, err := c.Get(context.Background(), "job-race")
+	if err != nil {
+		t.Fatalf("cached Get failed: %v", err)
+	}
+	if snapCached.LimitUSD != 25.0 {
+		t.Fatalf("cached LimitUSD = %v, want 25.0", snapCached.LimitUSD)
+	}
+
+	store.mu.Lock()
+	callsAfterHit := store.calls
+	store.mu.Unlock()
+	if callsAfterHit != callsBeforeHit {
+		t.Errorf("expected post-invalidate read to stay cached (calls %d -> %d)", callsBeforeHit, callsAfterHit)
+	}
 }

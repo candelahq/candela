@@ -167,9 +167,9 @@ func handleCreate(w http.ResponseWriter, r *http.Request, store Store, cache Cac
 		return
 	}
 
-	userID := strings.TrimSpace(req.UserID)
+	userID := strings.ToLower(strings.TrimSpace(req.UserID))
 	if userID == "" {
-		userID = caller.EffectiveID()
+		userID = strings.ToLower(strings.TrimSpace(caller.EffectiveID()))
 	}
 
 	tb := &storage.TaskBudget{
@@ -266,13 +266,20 @@ func parseExpiry(rawExpiresAt string, ttlSeconds *int64, now time.Time) (time.Ti
 		if !utc.After(now) {
 			return time.Time{}, errors.New("expires_at must be in the future")
 		}
+		if utc.Year() > 9999 {
+			return time.Time{}, errors.New("expires_at must not exceed year 9999 in UTC")
+		}
 		return utc, nil
 	}
 	if ttlSeconds != nil {
 		if *ttlSeconds <= 0 || *ttlSeconds > maxTTLSeconds {
 			return time.Time{}, errors.New("ttl_seconds must be positive")
 		}
-		return now.Add(time.Duration(*ttlSeconds) * time.Second), nil
+		expiresAt := now.UTC().Add(time.Duration(*ttlSeconds) * time.Second).UTC()
+		if expiresAt.Year() > 9999 {
+			return time.Time{}, errors.New("ttl_seconds exceeds maximum expiry year 9999")
+		}
+		return expiresAt, nil
 	}
 	return time.Time{}, nil
 }

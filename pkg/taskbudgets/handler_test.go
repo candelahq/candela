@@ -198,9 +198,9 @@ func TestHandler_AuthAndAuthz(t *testing.T) {
 		}
 	})
 
-	t.Run("admin user succeeds", func(t *testing.T) {
+	t.Run("admin user succeeds and normalizes mixed-case user_id", func(t *testing.T) {
 		caller := &auth.Identity{ID: "admin-uid", Email: adminEmail}
-		rr := execReq(h, http.MethodPost, "/api/v1/task-budgets", `{"task_id":"run-admin-1","limit_usd":2.5,"user_id":"worker@azra.ai"}`, caller)
+		rr := execReq(h, http.MethodPost, "/api/v1/task-budgets", `{"task_id":"run-admin-1","limit_usd":2.5,"user_id":"  Worker@Azra.AI  "}`, caller)
 		if rr.Code != http.StatusCreated {
 			t.Fatalf("status = %d, want 201; body=%s", rr.Code, rr.Body.String())
 		}
@@ -209,7 +209,14 @@ func TestHandler_AuthAndAuthz(t *testing.T) {
 			t.Fatalf("unmarshal: %v", err)
 		}
 		if got.UserID != "worker@azra.ai" {
-			t.Errorf("UserID = %q, want worker@azra.ai", got.UserID)
+			t.Errorf("response UserID = %q, want worker@azra.ai", got.UserID)
+		}
+		stored, err := store.GetTaskBudget(context.Background(), "run-admin-1")
+		if err != nil {
+			t.Fatalf("store.GetTaskBudget: %v", err)
+		}
+		if stored.UserID != "worker@azra.ai" {
+			t.Errorf("stored UserID = %q, want worker@azra.ai", stored.UserID)
 		}
 	})
 }
@@ -242,6 +249,7 @@ func TestHandler_ValidationAndConflicts(t *testing.T) {
 		{"both expires_at and ttl_seconds", "/api/v1/task-budgets", fmt.Sprintf(`{"task_id":"run-x","limit_usd":1,"expires_at":%q,"ttl_seconds":60}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339)), http.StatusBadRequest},
 		{"invalid expires_at", "/api/v1/task-budgets", `{"task_id":"run-x","limit_usd":1,"expires_at":"not-a-date"}`, http.StatusBadRequest},
 		{"past expires_at", "/api/v1/task-budgets", fmt.Sprintf(`{"task_id":"run-x","limit_usd":1,"expires_at":%q}`, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)), http.StatusBadRequest},
+		{"year 10000 after UTC normalization", "/api/v1/task-budgets", `{"task_id":"run-x","limit_usd":1,"expires_at":"9999-12-31T23:59:59-01:00"}`, http.StatusBadRequest},
 		{"zero ttl_seconds", "/api/v1/task-budgets", `{"task_id":"run-x","limit_usd":1,"ttl_seconds":0}`, http.StatusBadRequest},
 		{"negative ttl_seconds", "/api/v1/task-budgets", `{"task_id":"run-x","limit_usd":1,"ttl_seconds":-10}`, http.StatusBadRequest},
 		{"extra path segment on POST", "/api/v1/task-budgets/extra", `{"task_id":"run-x","limit_usd":1}`, http.StatusNotFound},
@@ -261,6 +269,20 @@ func TestHandler_ValidationAndConflicts(t *testing.T) {
 		rr := execReq(h, http.MethodPost, "/api/v1/task-budgets", big, admin)
 		if rr.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("status = %d, want 413; body=%s", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("max valid year 9999 UTC expires_at succeeds", func(t *testing.T) {
+		rr := execReq(h, http.MethodPost, "/api/v1/task-budgets", `{"task_id":"run-max-year","limit_usd":1.0,"expires_at":"9999-12-31T23:59:59Z"}`, admin)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body=%s", rr.Code, rr.Body.String())
+		}
+		var created storage.TaskBudget
+		if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+			t.Fatalf("unmarshal 9999 expiry: %v", err)
+		}
+		if created.ExpiresAt.UTC().Year() != 9999 {
+			t.Errorf("ExpiresAt = %v, want year 9999", created.ExpiresAt)
 		}
 	})
 
@@ -313,8 +335,8 @@ func TestHandler_ValidationAndConflicts(t *testing.T) {
 		if len(cache.invalidated) < 2 || cache.invalidated[len(cache.invalidated)-1] != "run-ttl" {
 			t.Errorf("expected cache invalidation for run-ttl, got %v", cache.invalidated)
 		}
-		if len(store.auditEvents) != 2 {
-			t.Errorf("expected 2 audit records, got %d", len(store.auditEvents))
+		if len(store.auditEvents) != 3 {
+			t.Errorf("expected 3 audit records, got %d", len(store.auditEvents))
 		}
 	})
 }

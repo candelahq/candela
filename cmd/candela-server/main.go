@@ -655,7 +655,7 @@ func main() {
 			if dsn == "" {
 				dsn = cfg.Storage.Postgres.DSN
 			}
-			catPG, err := openPostgresStore(context.Background(), dsn, cfg)
+			catPG, err := openPostgresStore(context.Background(), dsn, cfg, false)
 			if err != nil {
 				slog.Error("failed to initialize Postgres client for catalog", "error", err)
 				slog.Warn("falling back to config-based catalog with embedded pricing")
@@ -781,7 +781,7 @@ func main() {
 			uPG = pgStore
 		} else {
 			var err error
-			uPG, err = openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+			uPG, err = openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg, false)
 			if err != nil {
 				slog.Error("failed to initialize Postgres user store", "error", err)
 				os.Exit(1)
@@ -1646,7 +1646,7 @@ func newAdminMux(promHandler, healthz, readyz http.Handler) *http.ServeMux {
 	return adminMux
 }
 
-func openPostgresStore(ctx context.Context, dsn string, cfg *Config) (*pgstore.Store, error) {
+func openPostgresStore(ctx context.Context, dsn string, cfg *Config, requireDorisSync bool) (*pgstore.Store, error) {
 	if dsn == "" {
 		dsn = cfg.Storage.Postgres.DSN
 	}
@@ -1659,13 +1659,14 @@ func openPostgresStore(ctx context.Context, dsn string, cfg *Config) (*pgstore.S
 		cacheTTL = d
 	}
 	return pgstore.New(ctx, pgstore.Config{
-		DSN:               dsn,
-		MaxConns:          cfg.Storage.Postgres.MaxConns,
-		MinConns:          cfg.Storage.Postgres.MinConns,
-		RetentionDays:     cfg.Storage.Postgres.RetentionDays,
-		UserCacheTTL:      cacheTTL,
-		IncludeContent:    cfg.Storage.Postgres.IncludeContent || cfg.Proxy.IncludeContent,
-		DisablePartitions: cfg.Storage.Postgres.DisablePartitions,
+		DSN:                        dsn,
+		MaxConns:                   cfg.Storage.Postgres.MaxConns,
+		MinConns:                   cfg.Storage.Postgres.MinConns,
+		RetentionDays:              cfg.Storage.Postgres.RetentionDays,
+		UserCacheTTL:               cacheTTL,
+		IncludeContent:             cfg.Storage.Postgres.IncludeContent || cfg.Proxy.IncludeContent,
+		DisablePartitions:          cfg.Storage.Postgres.DisablePartitions,
+		RequireDorisSyncBeforeDrop: requireDorisSync,
 	})
 }
 
@@ -1764,7 +1765,7 @@ func initStorageWithPG(cfg *Config) (*pgstore.Store, storage.SpanReader, []stora
 		writers = append(writers, store)
 		closers = append(closers, func() { _ = store.Close() })
 	case "postgres":
-		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg, false)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -1791,7 +1792,7 @@ func initStorageWithPG(cfg *Config) (*pgstore.Store, storage.SpanReader, []stora
 		reader = dr
 		writers = append(writers, dw)
 	case "tiered":
-		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg, cfg.Storage.Doris.FEURL != "")
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}

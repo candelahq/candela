@@ -65,10 +65,7 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 								return
 							}
 							if rec.Role != "" {
-								if user.Claims == nil {
-									user.Claims = make(map[string]any)
-								}
-								user.Claims["role"] = rec.Role
+								user = withUserRoleClaim(user, rec.Role)
 							}
 						}
 					}
@@ -204,4 +201,17 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 		slog.Warn("missing authentication", "path", r.URL.Path)
 		writeError(w, http.StatusUnauthorized, "missing authentication")
 	})
+}
+
+// withUserRoleClaim clones u and its Claims map before setting claims["role"],
+// preventing data races on cached *Identity pointers returned by ResolverChain.
+func withUserRoleClaim(u *User, role string) *User {
+	cloned := *u
+	claims := make(map[string]any, len(u.Claims)+1)
+	for k, v := range u.Claims {
+		claims[k] = v
+	}
+	claims["role"] = role
+	cloned.Claims = claims
+	return &cloned
 }

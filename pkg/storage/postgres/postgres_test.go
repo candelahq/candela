@@ -180,21 +180,27 @@ func TestUserTTLCache_GenerationPreventsStaleRepopulation(t *testing.T) {
 func TestShouldDropPartition_RespectsDorisSyncCursor(t *testing.T) {
 	cutoff := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	oldDay := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) // end = 2026-12-06T00:00:00Z
+	behind := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	ahead := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
 
-	// Nil cursor (Doris backfill not active): drop expired partition.
-	if !shouldDropPartition(oldDay, cutoff, nil) {
-		t.Error("expected old partition to drop when no sync cursor exists")
+	// Pure postgres mode (requireDorisSync=false): drop expired partitions even if a stale cursor exists.
+	if !shouldDropPartition(oldDay, cutoff, false, nil) {
+		t.Error("expected old partition to drop in pure postgres mode with nil cursor")
+	}
+	if !shouldDropPartition(oldDay, cutoff, false, &behind) {
+		t.Error("expected old partition to drop in pure postgres mode regardless of stale doris cursor")
 	}
 
-	// Cursor behind partition end-of-day: retain partition.
-	behind := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
-	if shouldDropPartition(oldDay, cutoff, &behind) {
+	// Tiered mode (requireDorisSync=true): retain when cursor is nil or behind partition end-of-day.
+	if shouldDropPartition(oldDay, cutoff, true, nil) {
+		t.Error("must not drop partition in tiered mode before doris sync cursor is initialized")
+	}
+	if shouldDropPartition(oldDay, cutoff, true, &behind) {
 		t.Error("must not drop partition whose end-of-day is after doris sync cursor")
 	}
 
-	// Cursor at or past partition end-of-day: safe to drop.
-	ahead := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
-	if !shouldDropPartition(oldDay, cutoff, &ahead) {
+	// Tiered mode with cursor at or past partition end-of-day: safe to drop.
+	if !shouldDropPartition(oldDay, cutoff, true, &ahead) {
 		t.Error("expected partition to drop once doris sync cursor passed partition end")
 	}
 }
@@ -203,16 +209,20 @@ func TestStripPHIMap(t *testing.T) {
 	in := map[string]string{
 		"gen_ai.prompt":          "secret",
 		"gen_ai.prompt.0.text":   "secret",
+		"gen_ai.prompt_0":        "secret",
 		"gen_ai.completion":      "secret",
 		"gen_ai.completion.role": "secret",
+		"gen_ai.completion_0":    "secret",
 		"input":                  "secret",
 		"input.messages":         "secret",
 		"output":                 "secret",
 		"output.content":         "secret",
 		"prompt":                 "secret",
 		"prompt.system":          "secret",
+		"prompt_text":            "secret",
 		"completion":             "secret",
 		"completion.text":        "secret",
+		"completion_text":        "secret",
 		"http.request_id":        "req-1",
 		"input_tokens":           "100",
 	}

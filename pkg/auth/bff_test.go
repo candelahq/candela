@@ -959,3 +959,88 @@ func TestChainAuthMiddleware_BFFDisabledAndLiveUserAndBearerMe(t *testing.T) {
 		t.Fatalf("transient session store error = %d, want 503", rec503.Code)
 	}
 }
+
+func TestChainAuthMiddleware_ConcurrentBearerMe(t *testing.T) {
+	cache := NewIdentityCache(10, time.Minute)
+	cachedClaims := map[string]any{"sub": "alice-sub", "role": "viewer"}
+	cachedID := &Identity{
+		ID:       "alice-sub",
+		Email:    "alice@example.com",
+		Provider: "oidc",
+		Claims:   cachedClaims,
+	}
+	cache.Put("shared-bearer-token", cachedID)
+
+	chain := NewResolverChain(cache)
+	userStore := newMemUserStore()
+	_ = userStore.CreateUser(context.Background(), &storage.UserRecord{
+		ID:     "alice-sub",
+		Email:  "alice@example.com",
+		Role:   storage.RoleAdmin,
+		Status: storage.StatusActive,
+	})
+
+	handler := ChainAuthMiddlewareWithOptions(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := FromContext(r.Context())
+		if id == nil || id.Claims["role"] != storage.RoleAdmin {
+			http.Error(w, "missing live admin role", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}), ChainMiddlewareOptions{
+		Chain:     chain,
+		UserStore: userStore,
+	})
+
+	const workers = 32
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+			req.Header.Set("Authorization", "Bearer shared-bearer-token")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errs <- rec.Body.String()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("concurrent /auth/me failed: %s", msg)
+	}
+	if cachedClaims["role"] != "viewer" {
+		t.Fatalf("cached identity claims mutated: role=%v, want viewer", cachedClaims["role"])
+	}
+}
+
+func TestSanitizeReturnTo(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{"/traces", "/traces"},
+		{"/traces?model=gpt-4o&q=100%25", "/traces?model=gpt-4o&q=100%25"},
+		{"", "/"},
+		{"https://evil.example", "/"},
+		{"//evil.example", "/"},
+		{`/\evil.example`, "/"},
+		{"/%5Cevil.example", "/"},
+		{"/%5cevil.example", "/"},
+		{"/%2Fevil.example", "/"},
+		{"/traces\r\nSet-Cookie: evil=1", "/"},
+		{"/traces\tfoo", "/"},
+		{"/traces\x00foo", "/"},
+		{"/traces\x7ffoo", "/"},
+		{"/traces%0d%0abar", "/"},
+	}
+	for _, tc := range tests {
+		if got := sanitizeReturnTo(tc.raw); got != tc.want {
+			t.Errorf("sanitizeReturnTo(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

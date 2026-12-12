@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -293,7 +294,7 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 		"start_time":   "MIN(s.start_time)",
 		"total_tokens": "COALESCE(SUM(s.total_tokens), 0)",
 		"total_cost":   "COALESCE(SUM(s.cost_usd), 0)",
-		"duration":     "CAST(TIMESTAMPDIFF(MICROSECOND, MIN(s.start_time), MAX(s.end_time)) AS DOUBLE) / 1000000.0",
+		"duration":     "MICROSECONDS_DIFF(MAX(s.end_time), MIN(s.start_time))",
 		"span_count":   "COUNT(*)",
 	}
 	sortKey := q.OrderBy
@@ -336,15 +337,15 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 			op = ">"
 		}
 		switch sortKey {
-		case "total_cost", "duration":
-			if cursor.SortFloat != nil {
+		case "total_cost":
+			if cursor.SortFloat != nil && !math.IsNaN(*cursor.SortFloat) && !math.IsInf(*cursor.SortFloat, 0) {
 				havingClauses = append(havingClauses, fmt.Sprintf("(%s %s ? OR (%s = ? AND s.trace_id %s ?))", orderExpr, op, orderExpr, op))
 				havingArgs = append(havingArgs, *cursor.SortFloat, *cursor.SortFloat, cursor.ID)
 			} else {
 				havingClauses = append(havingClauses, fmt.Sprintf("(MIN(s.start_time) %s ? OR (MIN(s.start_time) = ? AND s.trace_id %s ?))", op, op))
 				havingArgs = append(havingArgs, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
 			}
-		case "total_tokens", "span_count":
+		case "total_tokens", "span_count", "duration":
 			if cursor.SortInt != nil {
 				havingClauses = append(havingClauses, fmt.Sprintf("(%s %s ? OR (%s = ? AND s.trace_id %s ?))", orderExpr, op, orderExpr, op))
 				havingArgs = append(havingArgs, *cursor.SortInt, *cursor.SortInt, cursor.ID)
@@ -443,10 +444,12 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 		switch sortKey {
 		case "total_cost":
 			v := last.TotalCostUSD
-			nextCursor.SortFloat = &v
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				nextCursor.SortFloat = &v
+			}
 		case "duration":
-			v := last.Duration.Seconds()
-			nextCursor.SortFloat = &v
+			v := last.Duration.Microseconds()
+			nextCursor.SortInt = &v
 		case "total_tokens":
 			v := last.TotalTokens
 			nextCursor.SortInt = &v

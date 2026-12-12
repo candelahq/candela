@@ -889,8 +889,22 @@ func pkceS256(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+func hasUnsafeRedirectChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '\\' || b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeReturnTo(raw string) string {
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || hasUnsafeRedirectChars(raw) {
+		return "/"
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil || !strings.HasPrefix(decoded, "/") || strings.HasPrefix(decoded, "//") || hasUnsafeRedirectChars(decoded) {
 		return "/"
 	}
 	return raw

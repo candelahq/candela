@@ -75,17 +75,18 @@ func createPartitionOnConn(ctx context.Context, conn *pgxpool.Conn, day time.Tim
 	return nil
 }
 
-func shouldDropPartition(partDate, cutoff time.Time, syncedCursor *time.Time) bool {
+func shouldDropPartition(partDate, cutoff time.Time, requireDorisSync bool, syncedCursor *time.Time) bool {
 	if !partDate.Before(cutoff) {
 		return false
 	}
-	if syncedCursor != nil {
-		_, partEnd := partitionBoundsForDate(partDate)
-		if partEnd.After(syncedCursor.UTC()) {
-			return false
-		}
+	if !requireDorisSync {
+		return true
 	}
-	return true
+	if syncedCursor == nil {
+		return false
+	}
+	_, partEnd := partitionBoundsForDate(partDate)
+	return !partEnd.After(syncedCursor.UTC())
 }
 
 // EnsurePartitions creates daily partitions from today through +3 days ahead and drops
@@ -123,12 +124,15 @@ func (s *Store) EnsurePartitions(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// Drop partitions strictly older than RetentionDays, unless Doris backfill
-	// has an active sync cursor that has not yet passed the partition's end-of-day.
+	// Drop partitions strictly older than RetentionDays. When RequireDorisSyncBeforeDrop
+	// is enabled (tiered storage mode), retain any partition whose end-of-day has not
+	// yet been passed by doris_sync_cursor.
 	cutoff := today.AddDate(0, 0, -s.retentionDays)
 	var syncedCursor *time.Time
-	if err := conn.QueryRow(ctx, `SELECT MIN(last_synced_start_time) FROM doris_sync_cursor`).Scan(&syncedCursor); err != nil {
-		return fmt.Errorf("querying doris_sync_cursor: %w", err)
+	if s.requireDorisSyncBeforeDrop {
+		if err := conn.QueryRow(ctx, `SELECT MIN(last_synced_start_time) FROM doris_sync_cursor`).Scan(&syncedCursor); err != nil {
+			return fmt.Errorf("querying doris_sync_cursor: %w", err)
+		}
 	}
 
 	rows, err := conn.Query(ctx, `
@@ -161,15 +165,19 @@ func (s *Store) EnsurePartitions(ctx context.Context, now time.Time) error {
 		if !ok {
 			continue
 		}
-		if shouldDropPartition(partDate, cutoff, syncedCursor) {
+		if shouldDropPartition(partDate, cutoff, s.requireDorisSyncBeforeDrop, syncedCursor) {
 			dropSQL := fmt.Sprintf(`DROP TABLE IF EXISTS %s`, quoteIdent(name))
 			if _, err := conn.Exec(ctx, dropSQL); err != nil {
 				return fmt.Errorf("dropping expired partition %s: %w", name, err)
 			}
 			slog.Info("postgres: dropped expired span partition", "partition", name, "cutoff", cutoff.Format("2006-01-02"))
-		} else if partDate.Before(cutoff) && syncedCursor != nil {
+		} else if partDate.Before(cutoff) && s.requireDorisSyncBeforeDrop {
+			cursorStr := "<none>"
+			if syncedCursor != nil {
+				cursorStr = syncedCursor.UTC().Format(time.RFC3339)
+			}
 			slog.Warn("postgres: retaining expired partition not yet synced to doris",
-				"partition", name, "synced_cursor", syncedCursor.UTC().Format(time.RFC3339))
+				"partition", name, "synced_cursor", cursorStr)
 		}
 	}
 

@@ -48,10 +48,27 @@ export function useAuth() {
   return useContext(AuthContext);
 }
 
+function hasUnsafeRedirectChars(value: string): boolean {
+  if (value.includes("\\")) return true;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function getValidatedFromParam(): string | null {
   if (typeof window === "undefined") return null;
   const from = new URLSearchParams(window.location.search).get("from");
-  if (!from || !from.startsWith("/") || from.startsWith("//")) {
+  if (!from || !from.startsWith("/") || from.startsWith("//") || hasUnsafeRedirectChars(from)) {
+    return null;
+  }
+  try {
+    const decoded = decodeURIComponent(from);
+    if (!decoded.startsWith("/") || decoded.startsWith("//") || hasUnsafeRedirectChars(decoded)) {
+      return null;
+    }
+  } catch {
     return null;
   }
   return from;

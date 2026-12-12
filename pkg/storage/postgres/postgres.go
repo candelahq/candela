@@ -33,23 +33,25 @@ const (
 
 // Config holds PostgreSQL connection, pool, retention, and cache settings.
 type Config struct {
-	DSN               string        `yaml:"dsn"`
-	MaxConns          int32         `yaml:"max_conns"`          // default: 8
-	MinConns          int32         `yaml:"min_conns"`          // default: 1
-	RetentionDays     int           `yaml:"retention_days"`     // default: 7
-	UserCacheTTL      time.Duration `yaml:"user_cache_ttl"`     // default: 20s
-	IncludeContent    bool          `yaml:"include_content"`    // default: false (Zero-PHI)
-	DisablePartitions bool          `yaml:"disable_partitions"` // skip background goroutine (tests)
+	DSN                        string        `yaml:"dsn"`
+	MaxConns                   int32         `yaml:"max_conns"`                      // default: 8
+	MinConns                   int32         `yaml:"min_conns"`                      // default: 1
+	RetentionDays              int           `yaml:"retention_days"`                 // default: 7
+	UserCacheTTL               time.Duration `yaml:"user_cache_ttl"`                 // default: 20s
+	IncludeContent             bool          `yaml:"include_content"`                // default: false (Zero-PHI)
+	DisablePartitions          bool          `yaml:"disable_partitions"`             // skip initial & background partition maintenance
+	RequireDorisSyncBeforeDrop bool          `yaml:"require_doris_sync_before_drop"` // gate partition drops on doris_sync_cursor (tiered mode)
 }
 
 // Store implements Candela's PostgreSQL storage layer.
 type Store struct {
-	pool          *pgxpool.Pool
-	cfg           Config
-	budgetLocMu   sync.RWMutex
-	budgetLoc     *time.Location
-	includePhi    bool
-	retentionDays int
+	pool                       *pgxpool.Pool
+	cfg                        Config
+	budgetLocMu                sync.RWMutex
+	budgetLoc                  *time.Location
+	includePhi                 bool
+	retentionDays              int
+	requireDorisSyncBeforeDrop bool
 
 	userCache *userTTLCache
 
@@ -113,23 +115,23 @@ func NewWithPool(ctx context.Context, pool *pgxpool.Pool, cfg Config) (*Store, e
 	}
 
 	s := &Store{
-		pool:          pool,
-		cfg:           cfg,
-		budgetLoc:     time.UTC,
-		includePhi:    cfg.IncludeContent,
-		retentionDays: cfg.RetentionDays,
-		userCache:     newUserTTLCache(cfg.UserCacheTTL),
+		pool:                       pool,
+		cfg:                        cfg,
+		budgetLoc:                  time.UTC,
+		includePhi:                 cfg.IncludeContent,
+		retentionDays:              cfg.RetentionDays,
+		requireDorisSyncBeforeDrop: cfg.RequireDorisSyncBeforeDrop,
+		userCache:                  newUserTTLCache(cfg.UserCacheTTL),
 	}
 
 	if err := s.Migrate(ctx); err != nil {
 		return nil, fmt.Errorf("postgres: migrate: %w", err)
 	}
 
-	if err := s.EnsurePartitions(ctx, time.Now().UTC()); err != nil {
-		return nil, fmt.Errorf("postgres: initial partitions: %w", err)
-	}
-
 	if !cfg.DisablePartitions {
+		if err := s.EnsurePartitions(ctx, time.Now().UTC()); err != nil {
+			return nil, fmt.Errorf("postgres: initial partitions: %w", err)
+		}
 		s.startPartitionMaintainer()
 	}
 

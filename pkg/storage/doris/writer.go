@@ -191,6 +191,19 @@ func splitHostPortOptional(hp string) (string, string) {
 	return hp, ""
 }
 
+func encodeBatchNDJSON(spans []storage.Span) ([]byte, error) {
+	var encoded bytes.Buffer
+	for _, sp := range spans {
+		line, err := encodeNDJSONLine(sp)
+		if err != nil {
+			return nil, fmt.Errorf("doris writer: encoding span %s: %w", sp.SpanID, err)
+		}
+		encoded.Write(line)
+		encoded.WriteByte('\n')
+	}
+	return encoded.Bytes(), nil
+}
+
 // IngestSpans buffers spans in the NDJSON coalescer and flushes immediately
 // when row or byte thresholds are reached.
 func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
@@ -198,14 +211,9 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 		return nil
 	}
 
-	var encoded bytes.Buffer
-	for _, sp := range spans {
-		line, err := encodeNDJSONLine(sp)
-		if err != nil {
-			return fmt.Errorf("doris writer: encoding span %s: %w", sp.SpanID, err)
-		}
-		encoded.Write(line)
-		encoded.WriteByte('\n')
+	encoded, err := encodeBatchNDJSON(spans)
+	if err != nil {
+		return err
 	}
 
 	var payload []byte
@@ -215,7 +223,7 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 		w.mu.Unlock()
 		return fmt.Errorf("doris writer: closed")
 	}
-	w.buf.Write(encoded.Bytes())
+	w.buf.Write(encoded)
 	w.rowCount += len(spans)
 	if w.rowCount >= w.cfg.FlushRows || w.buf.Len() >= w.cfg.FlushBytes {
 		payload, rows = w.drainLocked()
@@ -226,6 +234,34 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 		return w.sendWithLock(ctx, payload, rows, w.cfg.GroupCommit)
 	}
 	return nil
+}
+
+// SendBatchSync encodes spans into NDJSON and sends them directly via Doris Stream
+// Load ("sync_mode") without buffering or requeuing on failure. Used by
+// BackfillWorker so failed retries never append duplicate spans into w.buf.
+func (w *Writer) SendBatchSync(ctx context.Context, spans []storage.Span) error {
+	if len(spans) == 0 {
+		return nil
+	}
+
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return fmt.Errorf("doris writer: closed")
+	}
+
+	payload, err := encodeBatchNDJSON(spans)
+	if err != nil {
+		return err
+	}
+
+	if err := w.acquireFlushSem(ctx); err != nil {
+		return err
+	}
+	defer w.releaseFlushSem()
+
+	return w.sendStreamLoad(ctx, payload, "sync_mode")
 }
 
 // Flush immediately sends any buffered spans via Doris Stream Load, serializing

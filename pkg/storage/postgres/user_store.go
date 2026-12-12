@@ -334,8 +334,10 @@ func (s *Store) TouchLastSeen(ctx context.Context, id string) error {
 	id = normalizeID(id)
 	var email string
 	err := s.pool.QueryRow(ctx, `
-		UPDATE users SET last_seen_at = $1
-		WHERE (id = $2 OR email = $2) AND status = 'active'
+		UPDATE users
+		SET last_seen_at = $1,
+			status = CASE WHEN status = 'provisioned' THEN 'active' ELSE status END
+		WHERE (id = $2 OR email = $2) AND status IN ('active', 'provisioned')
 		RETURNING email
 	`, time.Now().UTC(), id).Scan(&email)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -546,11 +548,18 @@ func (s *Store) GetSpendHistory(ctx context.Context, userID string, days int) ([
 	startDate := now.AddDate(0, 0, -days).Format("2006-01-02")
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT period_key, spent_usd, all_tokens_used
+		SELECT
+			REPLACE(period_key, 'hist:', '') AS day_key,
+			SUM(spent_usd),
+			SUM(all_tokens_used)
 		FROM daily_spend
-		WHERE user_id = $1 AND period_key < $2 AND period_key >= $3
+		WHERE user_id = $1
+			AND (period_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' OR period_key ~ '^hist:[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+			AND REPLACE(period_key, 'hist:', '') < $2
+			AND REPLACE(period_key, 'hist:', '') >= $3
 			AND (spent_usd > 0 OR all_tokens_used > 0)
-		ORDER BY period_key ASC
+		GROUP BY day_key
+		ORDER BY day_key ASC
 	`, userID, today, startDate)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: getting spend history: %w", err)
@@ -1038,10 +1047,11 @@ func (s *Store) DeductSpend(ctx context.Context, userID string, costUSD float64,
 			}
 		}
 
-		// Also upsert daily YYYY-MM-DD row for weekly/monthly users so GetSpendHistory
-		// returns accurate daily breakdown rows.
+		// Also upsert daily history row under hist:YYYY-MM-DD for weekly/monthly
+		// users so GetSpendHistory returns accurate daily breakdown rows without
+		// colliding with the bare YYYY-MM-DD daily budget enforcement key.
 		if periodType != "daily" {
-			dailyKey := now.Format("2006-01-02")
+			dailyKey := "hist:" + now.Format("2006-01-02")
 			if err := ensureUserExistsTx(txCtx, tx, userID); err != nil {
 				return fmt.Errorf("postgres: ensuring user for daily history in deduct tx: %w", err)
 			}

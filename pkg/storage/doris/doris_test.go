@@ -528,10 +528,88 @@ func TestWriter_RejectsInvalidJSONAndHTTPSDowngrade(t *testing.T) {
 		t.Fatalf("expected invalid JSON error, got %v", err)
 	}
 
-	// Verify HTTPS -> HTTP downgrade rejection in CheckRedirect.
-	httpsReq, _ := http.NewRequest(http.MethodPut, "https://doris-fe.local:8030/api/candela/llm_spans/_stream_load", nil)
-	httpTarget, _ := http.NewRequest(http.MethodPut, "http://doris-fe.local:8030/api/candela/llm_spans/_stream_load", nil)
-	if err := w.httpClient.CheckRedirect(httpTarget, []*http.Request{httpsReq}); err == nil {
-		t.Fatal("expected CheckRedirect to reject https -> http downgrade")
+	// Verify HTTPS -> HTTP downgrade rejection in CheckRedirect using the allowed host.
+	srvURL, _ := url.Parse(srv.URL)
+	httpsReq, _ := http.NewRequest(http.MethodPut, "https://"+srvURL.Host+"/api/candela/llm_spans/_stream_load", nil)
+	httpTarget, _ := http.NewRequest(http.MethodPut, "http://"+srvURL.Host+"/api/candela/llm_spans/_stream_load", nil)
+	if err := w.httpClient.CheckRedirect(httpTarget, []*http.Request{httpsReq}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected CheckRedirect to reject https -> http downgrade, got %v", err)
+	}
+}
+
+func TestBackfillWorker_SendBatchSyncNoDuplicatesOnRetry(t *testing.T) {
+	var failReq atomic.Bool
+	failReq.Store(true)
+	var bodies []string
+	var groupCommits []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groupCommits = append(groupCommits, r.Header.Get("group_commit"))
+		if failReq.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("busy"))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK"}`))
+	}))
+	defer srv.Close()
+
+	writer, err := NewWriter(WriterConfig{
+		FEURL:         srv.URL,
+		FlushInterval: time.Hour,
+		FlushRows:     100,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = writer.Close() }()
+
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	src := &mockHotSource{
+		spans: []storage.Span{
+			{SpanID: "s1", TraceID: "t1", StartTime: t0, EndTime: t0.Add(time.Millisecond)},
+			{SpanID: "s2", TraceID: "t2", StartTime: t0.Add(time.Minute), EndTime: t0.Add(time.Minute + time.Millisecond)},
+		},
+	}
+	bf := NewBackfillWorker(src, writer, BackfillConfig{BatchSize: 10})
+
+	// First RunOnce fails -> cursor stays zero and writer buffer stays empty (no requeue).
+	if _, err := bf.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected first RunOnce to fail on 503")
+	}
+	if !src.cursor.LastSyncedStartTime.IsZero() {
+		t.Fatalf("cursor advanced despite sync failure: %+v", src.cursor)
+	}
+	writer.mu.Lock()
+	bufLen := writer.buf.Len()
+	rowCount := writer.rowCount
+	writer.mu.Unlock()
+	if bufLen != 0 || rowCount != 0 {
+		t.Fatalf("failed SendBatchSync must not buffer/requeue spans, got bufLen=%d rowCount=%d", bufLen, rowCount)
+	}
+
+	// Second RunOnce succeeds -> server receives exactly the 2 spans once, no duplicates.
+	failReq.Store(false)
+	n, err := bf.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second RunOnce: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("synced = %d, want 2", n)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("expected 1 successful stream load body, got %d", len(bodies))
+	}
+	lines := strings.Split(strings.TrimSpace(bodies[0]), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 NDJSON lines (no duplicates), got %d: %q", len(lines), bodies[0])
+	}
+	for i, gc := range groupCommits {
+		if gc != "sync_mode" {
+			t.Errorf("request %d group_commit = %q, want sync_mode", i, gc)
+		}
 	}
 }

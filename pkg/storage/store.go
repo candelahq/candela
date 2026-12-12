@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -217,7 +218,13 @@ type PageCursor struct {
 
 // EncodePageCursor serializes a cursor to a base64 page token.
 func EncodePageCursor(c PageCursor) string {
-	b, _ := json.Marshal(c)
+	if c.SortFloat != nil && (math.IsNaN(*c.SortFloat) || math.IsInf(*c.SortFloat, 0)) {
+		c.SortFloat = nil
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return ""
+	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
@@ -233,6 +240,9 @@ func DecodePageCursor(token string) (PageCursor, error) {
 	var c PageCursor
 	if err := json.Unmarshal(b, &c); err != nil {
 		return PageCursor{}, fmt.Errorf("invalid page token: %w", err)
+	}
+	if c.SortFloat != nil && (math.IsNaN(*c.SortFloat) || math.IsInf(*c.SortFloat, 0)) {
+		return PageCursor{}, fmt.Errorf("invalid page token: non-finite sort value")
 	}
 	return c, nil
 }

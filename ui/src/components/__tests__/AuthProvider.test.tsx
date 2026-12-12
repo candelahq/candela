@@ -80,6 +80,21 @@ describe("AuthProvider", () => {
     window.history.replaceState({}, "", "/login?from=//evil.example.com");
     fireEvent.click(screen.getByText("Sign In"));
     expect(redirectSpy).toHaveBeenCalledWith(`${API_BASE_URL}/auth/login`);
+
+    for (const badFrom of [
+      "/\\evil.example",
+      "/%5Cevil.example",
+      encodeURIComponent("/%5Cevil.example"),
+      encodeURIComponent("/%2Fevil.example"),
+      "/traces%0d%0aSet-Cookie:x=1",
+      "/traces%09",
+      encodeURIComponent("/traces\x7f"),
+    ]) {
+      redirectSpy.mockClear();
+      window.history.replaceState({}, "", `/login?from=${badFrom}`);
+      fireEvent.click(screen.getByText("Sign In"));
+      expect(redirectSpy).toHaveBeenCalledWith(`${API_BASE_URL}/auth/login`);
+    }
   });
 
   it("redirects to post_logout_url on successful signOut", async () => {

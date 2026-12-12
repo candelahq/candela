@@ -3,8 +3,6 @@
 import { useState, useEffect, useCallback, useReducer } from "react";
 import { useAuth } from "@/components/AuthProvider";
 
-export const ONBOARDING_COMPLETED_KEY = "candela:onboarding_completed";
-
 export function openOnboardingWizard() {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("candela:open-onboarding"));
@@ -67,13 +65,6 @@ interface OnboardingWizardProps {
   onClose?: () => void;
 }
 
-// In-memory onboarding completion state (Zero Browser Storage ADR-0003).
-let onboardingCompletedInSession = false;
-
-export function resetOnboardingStateForTest() {
-  onboardingCompletedInSession = false;
-}
-
 export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) {
   const { user, configured, signIn } = useAuth();
   const [isOpen, setIsOpen] = useReducer((_: boolean, open: boolean) => open, Boolean(forceOpen));
@@ -84,21 +75,6 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
       setIsOpen(true);
     }
   }
-
-  useEffect(() => {
-    if (forceOpen) {
-      return;
-    }
-    if (
-      process.env.NEXT_PUBLIC_DISABLE_ONBOARDING === "true" ||
-      (typeof navigator !== "undefined" && navigator.webdriver)
-    ) {
-      return;
-    }
-    if (!onboardingCompletedInSession) {
-      setIsOpen(true);
-    }
-  }, [forceOpen]);
 
   const [currentStep, setCurrentStep] = useState(0);
   const [activeTab, setActiveTab] = useState(CONFIG_TABS[0].id);
@@ -111,23 +87,28 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
 
   const proxyUrl = typeof window !== "undefined" ? window.location.origin : "http://localhost:8181";
 
-  // Listen for external trigger (e.g. from /setup page)
+  // Listen for explicit trigger (e.g. "Launch Setup Wizard" button on /setup page).
+  // Under Zero Browser Storage (ADR-0003), we do not persist dismissal in browser storage
+  // and therefore do not auto-open on every page load.
   useEffect(() => {
-    const handleOpen = () => setIsOpen(true);
+    const handleOpen = () => {
+      setCurrentStep(0);
+      setProbeStatus("idle");
+      setProbeLatency(null);
+      setProbeError(null);
+      setIsOpen(true);
+    };
     window.addEventListener("candela:open-onboarding", handleOpen);
     return () => window.removeEventListener("candela:open-onboarding", handleOpen);
   }, []);
 
-  const handleClose = useCallback((markCompleted = false) => {
-    if (markCompleted) {
-      onboardingCompletedInSession = true;
-    }
+  const handleClose = useCallback(() => {
     setIsOpen(false);
     onClose?.();
   }, [onClose]);
 
-  const handleSkip = () => handleClose(true);
-  const handleFinish = () => handleClose(true);
+  const handleSkip = () => handleClose();
+  const handleFinish = () => handleClose();
 
   const handleCopy = async () => {
     const tab = CONFIG_TABS.find((t) => t.id === activeTab) ?? CONFIG_TABS[0];
@@ -215,7 +196,7 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
       aria-modal="true"
       aria-labelledby="onboarding-wizard-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget) handleClose(false);
+        if (e.target === e.currentTarget) handleClose();
       }}
     >
       <div className="onboarding-modal animate-in" onClick={(e) => e.stopPropagation()}>
@@ -246,7 +227,7 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
           <button
             type="button"
             className="modal-close"
-            onClick={() => handleClose(false)}
+            onClick={handleClose}
             aria-label="Close onboarding wizard"
           >
             ×

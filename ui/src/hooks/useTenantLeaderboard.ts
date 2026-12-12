@@ -82,12 +82,21 @@ export function useTenantLeaderboard() {
         const end = new Date(now).toISOString();
 
         const res = await fetch(
-          `${API_BASE_URL}/_local/api/leaderboard?limit=50&startTime=${encodeURIComponent(start)}&endTime=${encodeURIComponent(end)}`,
+          `${API_BASE_URL}/api/v1/leaderboard/tenants?limit=50&startTime=${encodeURIComponent(start)}&endTime=${encodeURIComponent(end)}`,
           { headers, credentials: "include", signal },
         );
 
         if (!res.ok) {
-          throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+          let errMsg = `HTTP ${res.status}: ${res.statusText}`;
+          try {
+            const errBody = await res.json();
+            if (typeof errBody?.error === "string" && errBody.error.length > 0) {
+              errMsg = errBody.error;
+            }
+          } catch {
+            // Fall back to HTTP status text when response body is not JSON.
+          }
+          throw new Error(errMsg);
         }
 
         const data = await res.json();

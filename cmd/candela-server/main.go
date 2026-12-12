@@ -47,6 +47,7 @@ import (
 	"github.com/candelahq/candela/pkg/connecthandlers"
 	"github.com/candelahq/candela/pkg/costcalc"
 	"github.com/candelahq/candela/pkg/forecast"
+	"github.com/candelahq/candela/pkg/leaderboard"
 	"github.com/candelahq/candela/pkg/modellimits"
 	"github.com/candelahq/candela/pkg/notify"
 	candelaotel "github.com/candelahq/candela/pkg/otel"
@@ -985,6 +986,9 @@ func main() {
 	} else {
 		slog.Warn("task spend API disabled: no user store configured")
 	}
+
+	mux.HandleFunc("/api/v1/leaderboard/tenants", leaderboard.Handler(reader, userStore))
+	slog.Info("tenant leaderboard API registered", "path", "/api/v1/leaderboard/tenants")
 
 	// Register LLM proxy routes (selective activation).
 	if cfg.Proxy.Enabled {

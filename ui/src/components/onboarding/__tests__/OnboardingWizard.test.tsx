@@ -3,7 +3,6 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import {
   OnboardingWizard,
   openOnboardingWizard,
-  resetOnboardingStateForTest,
 } from "../OnboardingWizard";
 
 const mockSignIn = vi.fn();
@@ -25,7 +24,6 @@ vi.mock("@/components/AuthProvider", () => ({
 describe("OnboardingWizard (Zero Browser Storage)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    resetOnboardingStateForTest();
     mockUser = null;
     mockConfigured = false;
     vi.stubGlobal("fetch", vi.fn());
@@ -36,41 +34,57 @@ describe("OnboardingWizard (Zero Browser Storage)", () => {
     vi.restoreAllMocks();
   });
 
-  it("opens automatically on first launch in session", () => {
-    render(<OnboardingWizard />);
+  it("stays closed on initial mount when forceOpen is not set", () => {
+    const { container } = render(<OnboardingWizard />);
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("renders when forceOpen is true", () => {
+    render(<OnboardingWizard forceOpen={true} />);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText(/Authenticate Your Workspace/i)).toBeInTheDocument();
   });
 
-  it("does not render after dismissed in the same session", () => {
-    const { unmount } = render(<OnboardingWizard />);
+  it("opens via openOnboardingWizard() custom event and closes on Skip or Finish", async () => {
+    render(<OnboardingWizard />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    act(() => {
+      openOnboardingWizard();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /next →/i }));
+    expect(screen.getByText(/Server Configuration/i)).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: /skip for now/i }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    unmount();
 
-    const { container } = render(<OnboardingWizard />);
-    expect(container.firstChild).toBeNull();
-  });
+    // Reopening via openOnboardingWizard() resets back to Step 1
+    act(() => {
+      openOnboardingWizard();
+    });
 
-  it("renders when forceOpen is true even after completion", () => {
-    const { unmount } = render(<OnboardingWizard />);
-    fireEvent.click(screen.getByRole("button", { name: /skip for now/i }));
-    unmount();
-
-    render(<OnboardingWizard forceOpen={true} />);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Authenticate Your Workspace/i)).toBeInTheDocument();
   });
 
   it("displays authenticated user email when signed in", () => {
     mockUser = { email: "alice@example.com", id: "alice@example.com", role: "developer" };
-    render(<OnboardingWizard />);
+    render(<OnboardingWizard forceOpen={true} />);
 
     expect(screen.getByText("alice@example.com")).toBeInTheDocument();
     expect(screen.getByText(/● Signed in/i)).toBeInTheDocument();
   });
 
   it("navigates through steps 1 to 4 using Next button", () => {
-    render(<OnboardingWizard />);
+    render(<OnboardingWizard forceOpen={true} />);
 
     expect(screen.getByText(/Authenticate Your Workspace/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /next →/i }));
@@ -91,7 +105,7 @@ describe("OnboardingWizard (Zero Browser Storage)", () => {
       clipboard: { writeText: writeTextSpy },
     });
 
-    render(<OnboardingWizard />);
+    render(<OnboardingWizard forceOpen={true} />);
     fireEvent.click(screen.getByRole("button", { name: /proxy/i }));
     expect(screen.getByText(/Set Up Your Proxy Client/i)).toBeInTheDocument();
 
@@ -115,7 +129,7 @@ describe("OnboardingWizard (Zero Browser Storage)", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
-    render(<OnboardingWizard />);
+    render(<OnboardingWizard forceOpen={true} />);
     fireEvent.click(screen.getByRole("button", { name: /verify/i }));
 
     const testButton = screen.getByRole("button", { name: /test connection/i });
@@ -131,23 +145,6 @@ describe("OnboardingWizard (Zero Browser Storage)", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("opens via openOnboardingWizard() custom event", async () => {
-    const { unmount } = render(<OnboardingWizard />);
-    fireEvent.click(screen.getByRole("button", { name: /skip for now/i }));
-    unmount();
-
-    render(<OnboardingWizard />);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-
-    act(() => {
-      openOnboardingWizard();
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole("dialog")).toBeInTheDocument();
-    });
-  });
-
   it("displays error state when connectivity probe fails", async () => {
     const mockFetch = vi.fn().mockResolvedValue({
       ok: false,
@@ -155,7 +152,7 @@ describe("OnboardingWizard (Zero Browser Storage)", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
-    render(<OnboardingWizard />);
+    render(<OnboardingWizard forceOpen={true} />);
     fireEvent.click(screen.getByRole("button", { name: /verify/i }));
 
     const testButton = screen.getByRole("button", { name: /test connection/i });

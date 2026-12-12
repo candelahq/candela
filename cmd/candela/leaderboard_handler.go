@@ -39,26 +39,43 @@ func (h *leaderboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	now := time.Now()
-	monthAgo := now.Add(-30 * 24 * time.Hour)
+	now := time.Now().UTC()
+	endTime := now
+	if rawEnd := r.URL.Query().Get("endTime"); rawEnd != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rawEnd); err == nil {
+			endTime = parsed.UTC()
+		}
+	}
+	startTime := endTime.Add(-30 * 24 * time.Hour)
+	if rawStart := r.URL.Query().Get("startTime"); rawStart != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rawStart); err == nil {
+			startTime = parsed.UTC()
+		}
+	}
 
 	tenants, err := h.reader.GetTenantLeaderboard(r.Context(), storage.UsageQuery{
 		ProjectID: "local",
-		StartTime: monthAgo,
-		EndTime:   now,
+		StartTime: startTime,
+		EndTime:   endTime,
 	}, limit)
 	if err != nil {
 		slog.Error("failed to query tenant leaderboard", "error", err)
 		// Don't fail the whole request if one leaderboard fails.
 	}
+	if tenants == nil {
+		tenants = []storage.TenantUsageSummary{}
+	}
 
 	jobs, err := h.reader.GetJobLeaderboard(r.Context(), storage.UsageQuery{
 		ProjectID: "local",
-		StartTime: monthAgo,
-		EndTime:   now,
+		StartTime: startTime,
+		EndTime:   endTime,
 	}, limit)
 	if err != nil {
 		slog.Error("failed to query job leaderboard", "error", err)
+	}
+	if jobs == nil {
+		jobs = []storage.JobUsageSummary{}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

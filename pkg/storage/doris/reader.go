@@ -42,14 +42,12 @@ func NewReader(cfg ReaderConfig) (*Reader, error) {
 		return nil, err
 	}
 
-	mysqlCfg, err := mysql.ParseDSN(cfg.DSN)
+	dsn, err := formatReaderDSN(cfg.DSN)
 	if err != nil {
-		return nil, fmt.Errorf("doris reader: invalid dsn: %w", err)
+		return nil, err
 	}
-	mysqlCfg.ParseTime = true
-	mysqlCfg.Loc = time.UTC
 
-	db, err := sql.Open("mysql", mysqlCfg.FormatDSN())
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("doris reader: opening mysql connection: %w", err)
 	}
@@ -66,7 +64,19 @@ func NewReader(cfg ReaderConfig) (*Reader, error) {
 	return &Reader{db: db, tableRef: tableRef}, nil
 }
 
-// NewReaderWithDB wraps an existing *sql.DB (useful for tests).
+// formatReaderDSN normalizes MySQL DSN options required by Apache Doris FE (:9030),
+// enabling client-side parameter interpolation because Doris FE rejects analytical
+// prepared statements with parameterized LIMIT clauses under COM_STMT_PREPARE.
+func formatReaderDSN(rawDSN string) (string, error) {
+	mysqlCfg, err := mysql.ParseDSN(rawDSN)
+	if err != nil {
+		return "", fmt.Errorf("doris reader: invalid dsn: %w", err)
+	}
+	mysqlCfg.ParseTime = true
+	mysqlCfg.Loc = time.UTC
+	mysqlCfg.InterpolateParams = true
+	return mysqlCfg.FormatDSN(), nil
+}
 func NewReaderWithDB(db *sql.DB, database, table string) (*Reader, error) {
 	if db == nil {
 		return nil, fmt.Errorf("doris reader: db is nil")
@@ -393,14 +403,13 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 		GROUP BY s.trace_id
 		%s
 		ORDER BY %s %s, s.trace_id %s
-		LIMIT ?
-	`, r.tableRef, cteWhere, r.tableRef, outerWhere, having, orderExpr, dir, dir)
+		LIMIT %d
+	`, r.tableRef, cteWhere, r.tableRef, outerWhere, having, orderExpr, dir, dir, q.PageSize+1)
 
-	args := make([]any, 0, len(cteArgs)+len(outerArgs)+len(havingArgs)+1)
+	args := make([]any, 0, len(cteArgs)+len(outerArgs)+len(havingArgs))
 	args = append(args, cteArgs...)
 	args = append(args, outerArgs...)
 	args = append(args, havingArgs...)
-	args = append(args, q.PageSize+1)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -518,15 +527,14 @@ func (r *Reader) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage
 		clauses = append(clauses, "(start_time < ? OR (start_time = ? AND span_id < ?))")
 		args = append(args, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
 	}
-	args = append(args, q.PageSize+1)
 
 	query := fmt.Sprintf(`
 		SELECT %s
 		FROM %s
 		WHERE %s
 		ORDER BY start_time DESC, span_id DESC
-		LIMIT ?
-	`, dorisSelectSpanCols, r.tableRef, strings.Join(clauses, " AND "))
+		LIMIT %d
+	`, dorisSelectSpanCols, r.tableRef, strings.Join(clauses, " AND "), q.PageSize+1)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -697,13 +705,12 @@ func (r *Reader) queryLeaderboard(ctx context.Context, q storage.UsageQuery, lim
 		WHERE %s AND s.%s != ''
 		GROUP BY s.%s
 		ORDER BY SUM(s.cost_usd) DESC, s.%s ASC
-		LIMIT ?
-	`, groupCol, groupCol, r.tableRef, where, groupCol, groupCol, groupCol, r.tableRef, groupCol, where, groupCol, groupCol, groupCol)
+		LIMIT %d
+	`, groupCol, groupCol, r.tableRef, where, groupCol, groupCol, groupCol, r.tableRef, groupCol, where, groupCol, groupCol, groupCol, limit)
 
-	args := make([]any, 0, len(whereArgs)*2+1)
+	args := make([]any, 0, len(whereArgs)*2)
 	args = append(args, whereArgs...)
 	args = append(args, whereArgs...)
-	args = append(args, limit)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

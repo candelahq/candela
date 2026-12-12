@@ -2,6 +2,8 @@ package doris
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,9 +11,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/candelahq/candela/pkg/storage"
 	"github.com/candelahq/candela/pkg/storage/postgres"
@@ -611,5 +616,147 @@ func TestBackfillWorker_SendBatchSyncNoDuplicatesOnRetry(t *testing.T) {
 		if gc != "sync_mode" {
 			t.Errorf("request %d group_commit = %q, want sync_mode", i, gc)
 		}
+	}
+}
+
+type capturedQuery struct {
+	query string
+	args  []driver.NamedValue
+}
+
+type queryCaptureStore struct {
+	mu      sync.Mutex
+	queries []capturedQuery
+}
+
+func (s *queryCaptureStore) record(q string, args []driver.NamedValue) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := make([]driver.NamedValue, len(args))
+	copy(copied, args)
+	s.queries = append(s.queries, capturedQuery{query: q, args: copied})
+}
+
+type captureDriver struct{}
+
+type captureConnector struct {
+	store *queryCaptureStore
+}
+
+func (c *captureConnector) Connect(context.Context) (driver.Conn, error) {
+	return &captureConn{store: c.store}, nil
+}
+
+func (c *captureConnector) Driver() driver.Driver { return captureDriver{} }
+
+func (d captureDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+type captureConn struct {
+	store *queryCaptureStore
+}
+
+func (c *captureConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *captureConn) Close() error                        { return nil }
+func (c *captureConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+
+func (c *captureConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.store.record(query, args)
+	if strings.Contains(strings.ToUpper(query), "SELECT COUNT(*)") {
+		return &captureRows{cols: []string{"cnt"}, data: [][]driver.Value{{int64(0)}}}, nil
+	}
+	return &captureRows{cols: []string{"empty"}}, nil
+}
+
+type captureRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *captureRows) Columns() []string { return r.cols }
+func (r *captureRows) Close() error      { return nil }
+func (r *captureRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestFormatReaderDSN_EnablesInterpolateParams(t *testing.T) {
+	dsn, err := formatReaderDSN("candela_reader:pw@tcp(doris-fe.doris.svc.cluster.local:9030)/candela")
+	if err != nil {
+		t.Fatalf("formatReaderDSN: %v", err)
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("ParseDSN(%q): %v", dsn, err)
+	}
+	if !cfg.InterpolateParams {
+		t.Errorf("InterpolateParams = false, want true (dsn=%q)", dsn)
+	}
+	if !cfg.ParseTime {
+		t.Errorf("ParseTime = false, want true")
+	}
+	if cfg.Loc != time.UTC {
+		t.Errorf("Loc = %v, want UTC", cfg.Loc)
+	}
+	if _, err := formatReaderDSN("not-a-valid-dsn://["); err == nil {
+		t.Fatal("expected invalid DSN error")
+	}
+}
+
+func TestReader_QueriesInlineIntegerLimitWithoutPlaceholders(t *testing.T) {
+	store := &queryCaptureStore{}
+	db := sql.OpenDB(&captureConnector{store: store})
+	defer func() { _ = db.Close() }()
+
+	r, err := NewReaderWithDB(db, "internal.candela", "llm_spans")
+	if err != nil {
+		t.Fatalf("NewReaderWithDB: %v", err)
+	}
+
+	now := time.Now().UTC()
+	qWindow := storage.UsageQuery{StartTime: now.Add(-time.Hour), EndTime: now}
+
+	if _, err := r.QueryTraces(context.Background(), storage.TraceQuery{
+		StartTime: qWindow.StartTime,
+		EndTime:   qWindow.EndTime,
+		PageSize:  25,
+	}); err != nil {
+		t.Fatalf("QueryTraces: %v", err)
+	}
+	if _, err := r.SearchSpans(context.Background(), storage.SpanQuery{
+		StartTime: qWindow.StartTime,
+		EndTime:   qWindow.EndTime,
+		PageSize:  10,
+	}); err != nil {
+		t.Fatalf("SearchSpans: %v", err)
+	}
+	if _, err := r.GetUserLeaderboard(context.Background(), qWindow, 7); err != nil {
+		t.Fatalf("GetUserLeaderboard: %v", err)
+	}
+
+	expectedLimits := []string{"LIMIT 26", "LIMIT 11", "LIMIT 7"}
+	var checked int
+	for _, q := range store.queries {
+		if strings.Contains(q.query, "LIMIT ?") {
+			t.Fatalf("query must not contain parameterized LIMIT ?: %s", q.query)
+		}
+		if strings.Contains(q.query, "LIMIT ") {
+			if checked >= len(expectedLimits) {
+				t.Fatalf("unexpected extra LIMIT query: %s", q.query)
+			}
+			if !strings.Contains(q.query, expectedLimits[checked]) {
+				t.Errorf("query %d missing %q in:\n%s", checked, expectedLimits[checked], q.query)
+			}
+			checked++
+		}
+	}
+	if checked != len(expectedLimits) {
+		t.Fatalf("checked %d LIMIT queries, want %d", checked, len(expectedLimits))
 	}
 }

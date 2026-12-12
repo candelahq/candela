@@ -63,9 +63,6 @@ var phiAttributeKeys = map[string]bool{
 }
 
 func scrubMap(m map[string]string) map[string]string {
-	if len(m) == 0 {
-		return nil
-	}
 	out := make(map[string]string, len(m))
 	for k, v := range m {
 		if phiAttributeKeys[strings.ToLower(k)] {
@@ -73,10 +70,28 @@ func scrubMap(m map[string]string) map[string]string {
 		}
 		out[k] = v
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
+}
+
+func formatKindString(k storage.SpanKind) string {
+	switch k {
+	case storage.SpanKindLLM:
+		return "LLM"
+	case storage.SpanKindAgent:
+		return "AGENT"
+	case storage.SpanKindTool:
+		return "TOOL"
+	case storage.SpanKindRetrieval:
+		return "RETRIEVAL"
+	case storage.SpanKindEmbedding:
+		return "EMBEDDING"
+	case storage.SpanKindChain:
+		return "CHAIN"
+	case storage.SpanKindGeneral:
+		return "GENERAL"
+	default:
+		return "UNSPECIFIED"
+	}
 }
 
 func formatStatusString(s storage.SpanStatus) string {
@@ -131,7 +146,7 @@ type dorisSpanRow struct {
 	TraceID             string            `json:"trace_id"`
 	ParentSpanID        string            `json:"parent_span_id"`
 	Name                string            `json:"name"`
-	Kind                int               `json:"kind"`
+	Kind                string            `json:"kind"`
 	Status              string            `json:"status"`
 	StatusMessage       string            `json:"status_message"`
 	EndTime             string            `json:"end_time"`
@@ -142,6 +157,7 @@ type dorisSpanRow struct {
 	UserID              string            `json:"user_id"`
 	SessionID           string            `json:"session_id"`
 	TenantID            string            `json:"tenant_id"`
+	TaskID              string            `json:"task_id"`
 	JobID               string            `json:"job_id"`
 	TraceGroup          string            `json:"trace_group"`
 	Model               string            `json:"model"`
@@ -159,8 +175,8 @@ type dorisSpanRow struct {
 	OutputRate          float64           `json:"output_rate"`
 	DiscountPercent     float64           `json:"discount_percent"`
 	GlobalDiscount      float64           `json:"global_discount"`
-	Labels              map[string]string `json:"labels,omitempty"`
-	Attributes          map[string]string `json:"attributes,omitempty"`
+	Labels              map[string]string `json:"labels"`
+	Attributes          map[string]string `json:"attributes"`
 }
 
 func spanToDorisRow(sp storage.Span) dorisSpanRow {
@@ -177,13 +193,21 @@ func spanToDorisRow(sp storage.Span) dorisSpanRow {
 		durMs = et.Sub(st).Milliseconds()
 	}
 
+	taskID := sp.JobID
+	if taskID == "" {
+		taskID = sp.Labels["task_id"]
+	}
+	if taskID == "" {
+		taskID = sp.Attributes["task_id"]
+	}
+
 	row := dorisSpanRow{
 		StartTime:     st.Format(dorisTimeFormat),
 		SpanID:        sp.SpanID,
 		TraceID:       sp.TraceID,
 		ParentSpanID:  sp.ParentSpanID,
 		Name:          sp.Name,
-		Kind:          int(sp.Kind),
+		Kind:          formatKindString(sp.Kind),
 		Status:        formatStatusString(sp.Status),
 		StatusMessage: sp.StatusMessage,
 		EndTime:       et.Format(dorisTimeFormat),
@@ -194,6 +218,7 @@ func spanToDorisRow(sp storage.Span) dorisSpanRow {
 		UserID:        sp.UserID,
 		SessionID:     sp.SessionID,
 		TenantID:      sp.TenantID,
+		TaskID:        taskID,
 		JobID:         sp.JobID,
 		TraceGroup:    sp.TraceGroup,
 		Labels:        scrubMap(sp.Labels),

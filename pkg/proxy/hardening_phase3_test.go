@@ -10,6 +10,7 @@ import (
 	"time"
 
 	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
@@ -163,7 +164,7 @@ func TestProxyMetrics_WiredIntoProxy(t *testing.T) {
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"1","model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}`))
+		_, _ = w.Write([]byte(`{"id":"1","model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":40}}}`))
 	}))
 	defer upstream.Close()
 
@@ -214,10 +215,41 @@ func TestProxyMetrics_WiredIntoProxy(t *testing.T) {
 		"candela_proxy_request_total",
 		"candela_proxy_request_active",
 		"candela_proxy_tokens_processed_total",
+		"candela_proxy_prompt_tokens_total",
+		"candela_proxy_cache_read_tokens_total",
 		"candela_proxy_cost_usd_USD_total",
 	} {
 		if !seen[name] {
 			t.Errorf("expected metric %q to be recorded; got %v", name, seen)
+		}
+	}
+
+	// Verify additive fallback when promptTokens == 0 (input + cache_read + cache_creation).
+	p.buildSpan(context.Background(), spanParams{
+		provider:     Provider{Name: "anthropic"},
+		model:        "claude-sonnet-4",
+		inputTokens:  10,
+		outputTokens: 5,
+		promptTokens: 0,
+		cacheTokens:  CacheTokens{CacheReadTokens: 80, CacheCreationTokens: 20},
+		startTime:    time.Now().Add(-time.Millisecond),
+		endTime:      time.Now(),
+	})
+
+	rec := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d", rec.Code)
+	}
+	metricsBody := rec.Body.String()
+	for _, want := range []string{
+		`candela_proxy_prompt_tokens_total{model="gpt-4o",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="openai"} 100`,
+		`candela_proxy_cache_read_tokens_total{model="gpt-4o",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="openai"} 40`,
+		`candela_proxy_prompt_tokens_total{model="claude-sonnet-4",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="anthropic"} 110`,
+		`candela_proxy_cache_read_tokens_total{model="claude-sonnet-4",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="anthropic"} 80`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Errorf("expected /metrics to contain %q\ngot:\n%s", want, metricsBody)
 		}
 	}
 }

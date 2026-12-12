@@ -331,3 +331,79 @@ func TestBackfillWorker_AdvancesCursorOnlyOnFlushSuccess(t *testing.T) {
 		t.Errorf("second RunOnce = (%d, %v), want (0, nil)", n2, err)
 	}
 }
+
+func TestEncodeNDJSONLine_EmptyMapsNonNullAndKindTaskID(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	t.Run("nil_maps_and_only_phi_keys_serialize_as_empty_objects", func(t *testing.T) {
+		sp := storage.Span{
+			SpanID:     "span-empty",
+			TraceID:    "trace-empty",
+			Name:       "llm.call",
+			Kind:       storage.SpanKindAgent,
+			StartTime:  now,
+			EndTime:    now.Add(10 * time.Millisecond),
+			Labels:     nil,
+			Attributes: map[string]string{"gen_ai.prompt": "SECRET", "gen_ai.completion": "SECRET"},
+			GenAI: &storage.GenAIAttributes{
+				InputContent:     "PHI",
+				OutputContent:    "PHI",
+				ReasoningContent: "PHI",
+			},
+		}
+		line, err := encodeNDJSONLine(sp)
+		if err != nil {
+			t.Fatalf("encodeNDJSONLine: %v", err)
+		}
+		raw := string(line)
+		for _, required := range []string{`"labels":{}`, `"attributes":{}`, `"kind":"AGENT"`, `"task_id":""`} {
+			if !strings.Contains(raw, required) {
+				t.Errorf("NDJSON missing %s in %s", required, raw)
+			}
+		}
+		for _, forbidden := range []string{"PHI", "SECRET", "input_content", "output_content", "reasoning_content", `"labels":null`, `"attributes":null`} {
+			if strings.Contains(raw, forbidden) {
+				t.Errorf("NDJSON must not contain %s in %s", forbidden, raw)
+			}
+		}
+	})
+
+	t.Run("task_id_prefers_job_id_then_labels_then_attributes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			sp   storage.Span
+			want string
+		}{
+			{
+				name: "job_id",
+				sp:   storage.Span{SpanID: "1", TraceID: "t", StartTime: now, JobID: "job-123", Labels: map[string]string{"task_id": "lbl-1"}},
+				want: "job-123",
+			},
+			{
+				name: "label_task_id",
+				sp:   storage.Span{SpanID: "2", TraceID: "t", StartTime: now, Labels: map[string]string{"task_id": "lbl-2"}, Attributes: map[string]string{"task_id": "attr-2"}},
+				want: "lbl-2",
+			},
+			{
+				name: "attr_task_id",
+				sp:   storage.Span{SpanID: "3", TraceID: "t", StartTime: now, Attributes: map[string]string{"task_id": "attr-3"}},
+				want: "attr-3",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				line, err := encodeNDJSONLine(tc.sp)
+				if err != nil {
+					t.Fatalf("encodeNDJSONLine: %v", err)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(line, &decoded); err != nil {
+					t.Fatalf("Unmarshal: %v", err)
+				}
+				if decoded["task_id"] != tc.want {
+					t.Errorf("task_id = %v, want %q", decoded["task_id"], tc.want)
+				}
+			})
+		}
+	})
+}

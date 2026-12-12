@@ -2856,6 +2856,16 @@ func (p *Proxy) buildSpan(ctx context.Context, params spanParams) {
 		if totalTokens > 0 {
 			p.metrics.TokensProcessed.Add(context.Background(), totalTokens, attrs)
 		}
+		truePromptTokens := params.promptTokens
+		if truePromptTokens <= 0 {
+			truePromptTokens = params.inputTokens + params.cacheTokens.CacheReadTokens + params.cacheTokens.CacheCreationTokens
+		}
+		if truePromptTokens > 0 {
+			p.metrics.PromptTokens.Add(context.Background(), truePromptTokens, attrs)
+		}
+		if params.cacheTokens.CacheReadTokens > 0 {
+			p.metrics.CacheReadTokens.Add(context.Background(), params.cacheTokens.CacheReadTokens, attrs)
+		}
 		if cost > 0 {
 			p.metrics.CostUSD.Add(context.Background(), cost, attrs)
 		}

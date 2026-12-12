@@ -153,6 +153,75 @@ func TestComputeWaterfall(t *testing.T) {
 	})
 }
 
+func TestUserTTLCache_GenerationPreventsStaleRepopulation(t *testing.T) {
+	c := newUserTTLCache(time.Minute)
+	genBefore := c.generation()
+	c.invalidate("usr-1")
+	c.setIfGen(&storage.UserRecord{
+		ID:     "usr-1",
+		Email:  "alice@example.com",
+		Status: storage.StatusActive,
+	}, genBefore)
+	if _, ok := c.get("usr-1"); ok {
+		t.Fatal("stale setIfGen must not repopulate cache after invalidate")
+	}
+
+	genAfter := c.generation()
+	c.setIfGen(&storage.UserRecord{
+		ID:     "usr-1",
+		Email:  "alice@example.com",
+		Status: storage.StatusActive,
+	}, genAfter)
+	if _, ok := c.get("usr-1"); !ok {
+		t.Fatal("fresh setIfGen should populate cache")
+	}
+}
+
+func TestShouldDropPartition_RespectsDorisSyncCursor(t *testing.T) {
+	cutoff := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	oldDay := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) // end = 2026-12-06T00:00:00Z
+
+	// Nil cursor (Doris backfill not active): drop expired partition.
+	if !shouldDropPartition(oldDay, cutoff, nil) {
+		t.Error("expected old partition to drop when no sync cursor exists")
+	}
+
+	// Cursor behind partition end-of-day: retain partition.
+	behind := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if shouldDropPartition(oldDay, cutoff, &behind) {
+		t.Error("must not drop partition whose end-of-day is after doris sync cursor")
+	}
+
+	// Cursor at or past partition end-of-day: safe to drop.
+	ahead := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	if !shouldDropPartition(oldDay, cutoff, &ahead) {
+		t.Error("expected partition to drop once doris sync cursor passed partition end")
+	}
+}
+
+func TestStripPHIMap(t *testing.T) {
+	in := map[string]string{
+		"gen_ai.prompt":          "secret",
+		"gen_ai.prompt.0.text":   "secret",
+		"gen_ai.completion":      "secret",
+		"gen_ai.completion.role": "secret",
+		"input":                  "secret",
+		"input.messages":         "secret",
+		"output":                 "secret",
+		"output.content":         "secret",
+		"prompt":                 "secret",
+		"prompt.system":          "secret",
+		"completion":             "secret",
+		"completion.text":        "secret",
+		"http.request_id":        "req-1",
+		"input_tokens":           "100",
+	}
+	got := stripPHIMap(in)
+	if len(got) != 2 || got["http.request_id"] != "req-1" || got["input_tokens"] != "100" {
+		t.Fatalf("unexpected stripped map: %+v", got)
+	}
+}
+
 func TestLivePostgresIntegration(t *testing.T) {
 	dsn := os.Getenv("CANDELA_TEST_POSTGRES_DSN")
 	if dsn == "" {

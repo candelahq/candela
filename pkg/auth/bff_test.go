@@ -93,6 +93,10 @@ func (m *memUserStore) CreateUser(_ context.Context, u *storage.UserRecord) erro
 	return nil
 }
 
+func (m *memUserStore) GetUser(_ context.Context, id string) (*storage.UserRecord, error) {
+	return m.GetUserByEmail(context.Background(), id)
+}
+
 func (m *memUserStore) GetUserByEmail(_ context.Context, email string) (*storage.UserRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -102,6 +106,13 @@ func (m *memUserStore) GetUserByEmail(_ context.Context, email string) (*storage
 	}
 	cp := *u
 	return &cp, nil
+}
+
+func (m *memUserStore) DeleteUser(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.users, strings.ToLower(id))
+	return nil
 }
 
 func (m *memUserStore) SetBudget(_ context.Context, b *storage.BudgetRecord) error {
@@ -343,6 +354,7 @@ func TestBFFFlow_PKCEAndPrivateKeyJWTAndSessionAuth(t *testing.T) {
 		})
 	})
 
+	t.Setenv("OIDC_CLIENT_ID", "")
 	sessStore := newMemSessionStore()
 	userStore := newMemUserStore()
 
@@ -410,7 +422,8 @@ func TestBFFFlow_PKCEAndPrivateKeyJWTAndSessionAuth(t *testing.T) {
 	}
 	state := authLoc.Query().Get("state")
 	issuedNonce = authLoc.Query().Get("nonce")
-	if authLoc.Query().Get("code_challenge_method") != "S256" || state == "" || issuedNonce == "" {
+	codeChallenge := authLoc.Query().Get("code_challenge")
+	if authLoc.Query().Get("code_challenge_method") != "S256" || codeChallenge == "" || state == "" || issuedNonce == "" {
 		t.Fatalf("missing PKCE/state/nonce in auth redirect: %s", authLoc.String())
 	}
 
@@ -438,6 +451,19 @@ func TestBFFFlow_PKCEAndPrivateKeyJWTAndSessionAuth(t *testing.T) {
 	if capturedAssertionType != jwtAssertionType || capturedAssertion == "" || capturedVerifier == "" {
 		t.Errorf("expected private_key_jwt + PKCE verifier, got type=%q assertionLen=%d verifierLen=%d",
 			capturedAssertionType, len(capturedAssertion), len(capturedVerifier))
+	}
+	if pkceS256(capturedVerifier) != codeChallenge {
+		t.Errorf("PKCE code_challenge mismatch: sha256(verifier)=%q, redirect challenge=%q",
+			pkceS256(capturedVerifier), codeChallenge)
+	}
+	var clearedTxCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == bff.txCookieName {
+			clearedTxCookie = c
+		}
+	}
+	if clearedTxCookie == nil || clearedTxCookie.MaxAge >= 0 {
+		t.Errorf("expected tx cookie to be cleared on callback, got %+v", clearedTxCookie)
 	}
 
 	// Verify auto-provisioned user & admin role & budget
@@ -583,4 +609,353 @@ func TestChainAuthMiddleware_BearerHumanAutoProvision(t *testing.T) {
 	}
 	// Verify unused oidc import check is satisfied by referencing oidc.ScopeOpenID.
 	_ = oidc.ScopeOpenID
+}
+
+type failingSessionStore struct {
+	*memSessionStore
+	getErr error
+	delErr error
+}
+
+func (f *failingSessionStore) GetSession(ctx context.Context, idHash string) (*storage.Session, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return f.memSessionStore.GetSession(ctx, idHash)
+}
+
+func (f *failingSessionStore) DeleteSession(ctx context.Context, idHash string) error {
+	if f.delErr != nil {
+		return f.delErr
+	}
+	return f.memSessionStore.DeleteSession(ctx, idHash)
+}
+
+type failingBudgetUserStore struct {
+	*memUserStore
+	budgetErr error
+}
+
+func (f *failingBudgetUserStore) SetBudget(_ context.Context, _ *storage.BudgetRecord) error {
+	return f.budgetErr
+}
+
+func TestBFF_EmailVerifiedAndErrorPaths(t *testing.T) {
+	t.Setenv("OIDC_CLIENT_ID", "")
+	idpKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	var emailVerifiedVal any
+	var includeEmailVerified bool
+	var issuedNonce string
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                srv.URL,
+			"authorization_endpoint":                srv.URL + "/authorize",
+			"token_endpoint":                        srv.URL + "/token",
+			"jwks_uri":                              srv.URL + "/jwks.json",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+		jwk := jose.JSONWebKey{Key: &idpKey.PublicKey, KeyID: "k1", Algorithm: string(jose.RS256), Use: "sig"}
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		signer, _ := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: idpKey}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1"))
+		claims := map[string]any{
+			"iss":   srv.URL,
+			"sub":   "sub-1",
+			"aud":   "client-1",
+			"exp":   time.Now().Add(time.Hour).Unix(),
+			"iat":   time.Now().Unix(),
+			"nonce": issuedNonce,
+			"email": "eve@example.com",
+		}
+		if includeEmailVerified {
+			claims["email_verified"] = emailVerifiedVal
+		}
+		idTok, _ := jwt.Signed(signer).Claims(claims).Serialize()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+			"id_token":     idTok,
+		})
+	})
+
+	sessStore := &failingSessionStore{memSessionStore: newMemSessionStore()}
+	userStore := newMemUserStore()
+
+	bff, err := NewBFFHandler(context.Background(), BFFConfig{
+		Enabled:        true,
+		Issuer:         srv.URL,
+		ClientID:       "client-1",
+		ClientSecret:   "secret-1",
+		RedirectURL:    "https://app.example.com/auth/callback",
+		AllowedOrigins: []string{"https://app.example.com"},
+		SessionTTL:     time.Hour,
+	}, ProvisionConfig{AutoProvisionUsers: true}, sessStore, userStore)
+	if err != nil {
+		t.Fatalf("NewBFFHandler: %v", err)
+	}
+	if bff.tokenClient == nil || bff.tokenClient.Timeout == 0 {
+		t.Fatalf("expected non-nil tokenClient with bounded timeout, got %+v", bff.tokenClient)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		include bool
+		val     any
+	}{
+		{"missing email_verified", false, nil},
+		{"false email_verified", true, false},
+		{"string email_verified", true, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			includeEmailVerified = tc.include
+			emailVerifiedVal = tc.val
+
+			loginReq := httptest.NewRequest(http.MethodGet, "/auth/login", nil)
+			loginRec := httptest.NewRecorder()
+			bff.HandleLogin(loginRec, loginReq)
+			loc, _ := url.Parse(loginRec.Header().Get("Location"))
+			state := loc.Query().Get("state")
+			issuedNonce = loc.Query().Get("nonce")
+
+			var txCookie *http.Cookie
+			for _, c := range loginRec.Result().Cookies() {
+				if c.Name == bff.txCookieName {
+					txCookie = c
+				}
+			}
+
+			cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?code=c1&state="+url.QueryEscape(state), nil)
+			cbReq.AddCookie(txCookie)
+			cbRec := httptest.NewRecorder()
+			bff.HandleCallback(cbRec, cbReq)
+			if cbRec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403; body=%s", cbRec.Code, cbRec.Body.String())
+			}
+			var cleared *http.Cookie
+			for _, c := range cbRec.Result().Cookies() {
+				if c.Name == bff.txCookieName {
+					cleared = c
+				}
+			}
+			if cleared == nil || cleared.MaxAge >= 0 {
+				t.Fatalf("expected tx cookie cleared on 403 error, got %+v", cleared)
+			}
+		})
+	}
+
+	// Logout store error returns 500 and keeps session cookie intact.
+	_ = sessStore.CreateSession(context.Background(), &storage.Session{
+		IDHash:    HashSessionToken("tok-1"),
+		UserID:    "alice@example.com",
+		Email:     "alice@example.com",
+		Role:      storage.RoleDeveloper,
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	})
+	_ = userStore.CreateUser(context.Background(), &storage.UserRecord{
+		ID:     "alice@example.com",
+		Email:  "alice@example.com",
+		Role:   storage.RoleAdmin,
+		Status: storage.StatusActive,
+	})
+
+	sessStore.delErr = errors.New("db write error")
+	logoutReq := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	logoutReq.Header.Set("Origin", "https://app.example.com")
+	logoutReq.AddCookie(&http.Cookie{Name: bff.CookieName(), Value: "tok-1"})
+	logoutRec := httptest.NewRecorder()
+	bff.HandleLogout(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusInternalServerError {
+		t.Fatalf("HandleLogout on store error = %d, want 500", logoutRec.Code)
+	}
+	if len(logoutRec.Result().Cookies()) != 0 {
+		t.Fatalf("HandleLogout must not clear cookie on 500, got %+v", logoutRec.Result().Cookies())
+	}
+	sessStore.delErr = nil
+
+	// HandleMe returns live updated role from userStore, 403 when inactive, 503 on store error.
+	meReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	meReq.AddCookie(&http.Cookie{Name: bff.CookieName(), Value: "tok-1"})
+	meRec := httptest.NewRecorder()
+	bff.HandleMe(meRec, meReq)
+	if meRec.Code != http.StatusOK || !strings.Contains(meRec.Body.String(), `"role":"admin"`) {
+		t.Fatalf("HandleMe live role = (%d, %s), want 200 with role=admin", meRec.Code, meRec.Body.String())
+	}
+
+	userStore.users["alice@example.com"].Status = storage.StatusInactive
+	meInactiveRec := httptest.NewRecorder()
+	bff.HandleMe(meInactiveRec, meReq)
+	if meInactiveRec.Code != http.StatusForbidden {
+		t.Fatalf("HandleMe inactive = %d, want 403", meInactiveRec.Code)
+	}
+
+	sessStore.getErr = errors.New("postgres down")
+	meErrRec := httptest.NewRecorder()
+	bff.HandleMe(meErrRec, meReq)
+	if meErrRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HandleMe store error = %d, want 503", meErrRec.Code)
+	}
+}
+
+func TestCheckOriginCSRF_WildcardRejected(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "https://app.example.com/auth/logout", nil)
+	req.Host = "app.example.com"
+	req.Header.Set("Origin", "https://evil.example.com")
+	if err := CheckOriginCSRF(req, []string{"*"}); err == nil {
+		t.Fatal("expected wildcard '*' to NOT allow cross-origin requests")
+	}
+
+	sameHostReq := httptest.NewRequest(http.MethodPost, "https://app.example.com/auth/logout", nil)
+	sameHostReq.Host = "app.example.com"
+	sameHostReq.Header.Set("X-Forwarded-Proto", "https")
+	sameHostReq.Header.Set("Origin", "https://app.example.com")
+	if err := CheckOriginCSRF(sameHostReq, []string{"*"}); err != nil {
+		t.Fatalf("expected same-host origin to succeed when only wildcard was configured, got: %v", err)
+	}
+}
+
+func TestEnsureProvisionedUser_RollsBackOnBudgetError(t *testing.T) {
+	store := &failingBudgetUserStore{
+		memUserStore: newMemUserStore(),
+		budgetErr:    errors.New("budget write failed"),
+	}
+	_, err := EnsureProvisionedUser(context.Background(), store, &Identity{
+		ID:    "sub-1",
+		Email: "newuser@example.com",
+	}, ProvisionConfig{
+		AutoProvisionUsers:        true,
+		DefaultUserDailyBudgetUSD: 10.0,
+	})
+	if err == nil {
+		t.Fatal("expected error when SetBudget fails")
+	}
+	if _, lookupErr := store.GetUserByEmail(context.Background(), "newuser@example.com"); !errors.Is(lookupErr, storage.ErrNotFound) {
+		t.Fatalf("expected user to be rolled back on SetBudget error, got lookupErr=%v", lookupErr)
+	}
+}
+
+func TestChainAuthMiddleware_BFFDisabledAndLiveUserAndBearerMe(t *testing.T) {
+	idpKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                srv.URL,
+			"jwks_uri":                              srv.URL + "/jwks.json",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+		jwk := jose.JSONWebKey{Key: &idpKey.PublicKey, KeyID: "k1", Algorithm: string(jose.RS256), Use: "sig"}
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
+	})
+
+	chain, err := BuildResolverChain(context.Background(), []ResolverEntry{
+		{Type: "oidc", Issuer: srv.URL, Audience: "cli-client"},
+	}, BuildOptions{})
+	if err != nil {
+		t.Fatalf("BuildResolverChain: %v", err)
+	}
+
+	signer, _ := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: idpKey}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1"))
+	tok, _ := jwt.Signed(signer).Claims(map[string]any{
+		"iss":   srv.URL,
+		"sub":   "bob-1",
+		"aud":   "cli-client",
+		"exp":   time.Now().Add(time.Hour).Unix(),
+		"iat":   time.Now().Unix(),
+		"email": "bob@example.com",
+	}).Serialize()
+
+	sessStore := &failingSessionStore{memSessionStore: newMemSessionStore()}
+	_ = sessStore.CreateSession(context.Background(), &storage.Session{
+		IDHash:    HashSessionToken("sess-1"),
+		UserID:    "bob@example.com",
+		Email:     "bob@example.com",
+		Role:      storage.RoleDeveloper,
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+	})
+	userStore := newMemUserStore()
+	_ = userStore.CreateUser(context.Background(), &storage.UserRecord{
+		ID:     "bob@example.com",
+		Email:  "bob@example.com",
+		Role:   storage.RoleAdmin,
+		Status: storage.StatusActive,
+	})
+
+	var sawRole any
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := FromContext(r.Context()); id != nil {
+			sawRole = id.Claims["role"]
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(id.Email))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+
+	// 1. BFF disabled rejects session cookie.
+	hDisabled := ChainAuthMiddlewareWithOptions(inner, ChainMiddlewareOptions{
+		Chain:        chain,
+		UserStore:    userStore,
+		SessionStore: sessStore,
+		BFFEnabled:   false,
+	})
+	reqCookie := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	reqCookie.AddCookie(&http.Cookie{Name: defaultBFFCookieName, Value: "sess-1"})
+	recDisabled := httptest.NewRecorder()
+	hDisabled.ServeHTTP(recDisabled, reqCookie)
+	if recDisabled.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled BFF with session cookie = %d, want 401", recDisabled.Code)
+	}
+
+	// 2. BFF enabled resolves live role, checks inactive, handles /auth/me with Bearer token.
+	hEnabled := ChainAuthMiddlewareWithOptions(inner, ChainMiddlewareOptions{
+		Chain:        chain,
+		UserStore:    userStore,
+		SessionStore: sessStore,
+		BFFEnabled:   true,
+	})
+	recLive := httptest.NewRecorder()
+	hEnabled.ServeHTTP(recLive, reqCookie)
+	if recLive.Code != http.StatusOK || sawRole != storage.RoleAdmin {
+		t.Fatalf("cookie auth live role = (%d, %v), want (200, admin)", recLive.Code, sawRole)
+	}
+
+	// /auth/me with Bearer attaches identity and live role.
+	sawRole = nil
+	meBearerReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	meBearerReq.Header.Set("Authorization", "Bearer "+tok)
+	meBearerRec := httptest.NewRecorder()
+	hEnabled.ServeHTTP(meBearerRec, meBearerReq)
+	if meBearerRec.Code != http.StatusOK || sawRole != storage.RoleAdmin {
+		t.Fatalf("/auth/me bearer = (%d, %v), want (200, admin)", meBearerRec.Code, sawRole)
+	}
+
+	// Inactive user rejected with 403 on cookie auth.
+	userStore.users["bob@example.com"].Status = storage.StatusInactive
+	recInactive := httptest.NewRecorder()
+	hEnabled.ServeHTTP(recInactive, reqCookie)
+	if recInactive.Code != http.StatusForbidden {
+		t.Fatalf("inactive user cookie auth = %d, want 403", recInactive.Code)
+	}
+
+	// Transient session store error returns 503.
+	sessStore.getErr = errors.New("timeout")
+	rec503 := httptest.NewRecorder()
+	hEnabled.ServeHTTP(rec503, reqCookie)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("transient session store error = %d, want 503", rec503.Code)
+	}
 }

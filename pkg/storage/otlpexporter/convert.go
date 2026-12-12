@@ -116,9 +116,26 @@ var phiAttrKeys = map[string]bool{
 	"gen_ai.output.messages": true,
 	"gen_ai.reasoning":       true,
 	"gen_ai.content":         true,
+	"input":                  true,
+	"output":                 true,
+	"prompt":                 true,
+	"completion":             true,
 	"input_content":          true,
 	"output_content":         true,
 	"reasoning_content":      true,
+}
+
+func isPHIAttrKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if phiAttrKeys[lk] {
+		return true
+	}
+	for _, prefix := range []string{"gen_ai.prompt.", "gen_ai.completion.", "input.", "output.", "prompt.", "completion."} {
+		if strings.HasPrefix(lk, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildAttributes creates OTLP attributes from a Candela span,
@@ -181,7 +198,7 @@ func buildAttributes(s storage.Span, includeContent bool) []*commonpb.KeyValue {
 	// Pass-through custom attributes — skip keys already set above to avoid duplicates
 	// and strip PHI content keys when includeContent is false.
 	for k, v := range s.Attributes {
-		if !includeContent && phiAttrKeys[strings.ToLower(k)] {
+		if !includeContent && isPHIAttrKey(k) {
 			continue
 		}
 		if !setKeys[k] {

@@ -43,12 +43,13 @@ type Writer struct {
 	includeContent bool
 }
 
-func applyOTLPEnvDefaults(cfg *Config) {
+func applyOTLPEnvDefaults(cfg *Config) (endpointFromGenericEnv bool) {
 	if cfg.Endpoint == "" {
 		if v := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); v != "" {
 			cfg.Endpoint = v
 		} else if v := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); v != "" {
 			cfg.Endpoint = v
+			endpointFromGenericEnv = true
 		}
 	}
 	if cfg.Protocol == "" {
@@ -89,6 +90,7 @@ func applyOTLPEnvDefaults(cfg *Config) {
 			}
 		}
 	}
+	return endpointFromGenericEnv
 }
 
 func parseOTLPHeadersEnv(raw string) map[string]string {
@@ -104,7 +106,7 @@ func parseOTLPHeadersEnv(raw string) map[string]string {
 		}
 		k := strings.TrimSpace(kv[0])
 		v := strings.TrimSpace(kv[1])
-		if unescaped, err := url.QueryUnescape(v); err == nil {
+		if unescaped, err := url.PathUnescape(v); err == nil {
 			v = unescaped
 		}
 		if k != "" {
@@ -116,7 +118,7 @@ func parseOTLPHeadersEnv(raw string) map[string]string {
 
 // New creates a new OTLP span writer.
 func New(ctx context.Context, cfg Config) (*Writer, error) {
-	applyOTLPEnvDefaults(&cfg)
+	endpointFromGenericEnv := applyOTLPEnvDefaults(&cfg)
 	if cfg.Endpoint == "" {
 		return nil, fmt.Errorf("otlpexporter: endpoint is required")
 	}
@@ -137,7 +139,7 @@ func New(ctx context.Context, cfg Config) (*Writer, error) {
 
 	switch cfg.Protocol {
 	case "http":
-		client, err = newHTTPClient(cfg)
+		client, err = newHTTPClient(cfg, endpointFromGenericEnv)
 	case "grpc":
 		return nil, fmt.Errorf("otlpexporter: gRPC support not yet implemented (use protocol: http)")
 	default:
@@ -197,11 +199,19 @@ func (w *Writer) Close() error {
 }
 
 // newHTTPClient creates an OTLP/HTTP trace client.
-func newHTTPClient(cfg Config) (otlptrace.Client, error) {
+func newHTTPClient(cfg Config, endpointFromGenericEnv bool) (otlptrace.Client, error) {
 	endpoint := cfg.Endpoint
-	if u, err := url.Parse(endpoint); err == nil && (u.Path == "" || u.Path == "/") {
-		u.Path = "/v1/traces"
-		endpoint = u.String()
+	if u, err := url.Parse(endpoint); err == nil {
+		if endpointFromGenericEnv {
+			trimmed := strings.TrimRight(u.Path, "/")
+			if !strings.HasSuffix(trimmed, "/v1/traces") {
+				u.Path = trimmed + "/v1/traces"
+				endpoint = u.String()
+			}
+		} else if u.Path == "" || u.Path == "/" {
+			u.Path = "/v1/traces"
+			endpoint = u.String()
+		}
 	}
 
 	opts := []otlptracehttp.Option{

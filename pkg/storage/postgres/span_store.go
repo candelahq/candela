@@ -63,6 +63,49 @@ func marshalMapJSON(m map[string]string) string {
 	return string(b)
 }
 
+func isPHIAttrKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	switch lk {
+	case "gen_ai.prompt",
+		"gen_ai.completion",
+		"gen_ai.input.messages",
+		"gen_ai.output.messages",
+		"gen_ai.reasoning",
+		"gen_ai.content",
+		"input",
+		"output",
+		"prompt",
+		"completion",
+		"input_content",
+		"output_content",
+		"reasoning_content":
+		return true
+	}
+	for _, prefix := range []string{"gen_ai.prompt.", "gen_ai.completion.", "input.", "output.", "prompt.", "completion."} {
+		if strings.HasPrefix(lk, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripPHIMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return m
+	}
+	var out map[string]string
+	for k, v := range m {
+		if isPHIAttrKey(k) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(m))
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // IngestSpans writes a batch of spans using pgx.CopyFrom after ensuring the
 // corresponding daily partitions exist.
 func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
@@ -70,15 +113,16 @@ func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
 		return nil
 	}
 
-	dates := make([]time.Time, len(spans))
+	now := time.Now().UTC()
+	startTimes := make([]time.Time, len(spans))
 	for i, sp := range spans {
-		st := sp.StartTime
+		st := sp.StartTime.UTC()
 		if st.IsZero() {
-			st = time.Now().UTC()
+			st = now
 		}
-		dates[i] = st.UTC()
+		startTimes[i] = st
 	}
-	if err := s.ensurePartitionForDates(ctx, dates); err != nil {
+	if err := s.ensurePartitionForDates(ctx, startTimes); err != nil {
 		return err
 	}
 
@@ -92,19 +136,21 @@ func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
 			if genAI == nil {
 				genAI = &storage.GenAIAttributes{}
 			}
-			st := sp.StartTime.UTC()
-			if st.IsZero() {
-				st = time.Now().UTC()
-			}
+			st := startTimes[i]
 			et := sp.EndTime.UTC()
 			if et.IsZero() {
 				et = st
 			}
 			var inContent, outContent, reasonContent string
+			attrs := sp.Attributes
+			labels := sp.Labels
 			if s.includePhi {
 				inContent = genAI.InputContent
 				outContent = genAI.OutputContent
 				reasonContent = genAI.ReasoningContent
+			} else {
+				attrs = stripPHIMap(attrs)
+				labels = stripPHIMap(labels)
 			}
 			return []any{
 				sp.SpanID, sp.TraceID, sp.ParentSpanID, sp.Name, int(sp.Kind), int(sp.Status), sp.StatusMessage,
@@ -115,7 +161,7 @@ func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
 				genAI.CacheReadTokens, genAI.CacheCreationTokens, genAI.PromptTokens,
 				genAI.CacheCostUSD, genAI.ThinkingTokens,
 				genAI.InputRate, genAI.OutputRate, genAI.DiscountPercent, genAI.GlobalDiscount,
-				marshalMapJSON(sp.Attributes), marshalMapJSON(sp.Labels),
+				marshalMapJSON(attrs), marshalMapJSON(labels),
 				sp.UserID, sp.SessionID, sp.TenantID, sp.JobID, sp.TraceGroup,
 			}, nil
 		}),
@@ -162,7 +208,8 @@ func scanPGSpans(rows pgx.Rows) ([]storage.Span, error) {
 			genAI.TotalTokens > 0 || genAI.CostUSD > 0 ||
 			genAI.CacheReadTokens > 0 || genAI.CacheCreationTokens > 0 ||
 			genAI.PromptTokens > 0 || genAI.CacheCostUSD > 0 ||
-			genAI.ThinkingTokens > 0 {
+			genAI.ThinkingTokens > 0 ||
+			genAI.InputContent != "" || genAI.OutputContent != "" || genAI.ReasoningContent != "" {
 			sp.GenAI = &genAI
 		}
 
@@ -263,15 +310,17 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 	}
 
 	orderCols := map[string]string{
-		"start_time":   "MIN(start_time)",
-		"total_tokens": "SUM(gen_ai_total_tokens)",
-		"total_cost":   "SUM(gen_ai_cost_usd)",
-		"duration":     "EXTRACT(EPOCH FROM (MAX(end_time) - MIN(start_time)))",
+		"start_time":   "MIN(spans.start_time)",
+		"total_tokens": "COALESCE(SUM(spans.gen_ai_total_tokens), 0)",
+		"total_cost":   "COALESCE(SUM(spans.gen_ai_cost_usd), 0)",
+		"duration":     "EXTRACT(EPOCH FROM (MAX(spans.end_time) - MIN(spans.start_time)))::double precision",
 		"span_count":   "COUNT(*)",
 	}
-	orderExpr, ok := orderCols[q.OrderBy]
+	sortKey := q.OrderBy
+	orderExpr, ok := orderCols[sortKey]
 	if !ok {
-		orderExpr = "MIN(start_time)"
+		sortKey = "start_time"
+		orderExpr = orderCols["start_time"]
 	}
 	dir := "DESC"
 	if ok && !q.Descending {
@@ -279,7 +328,6 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 	}
 
 	b := &pgArgBuilder{}
-	projParam := b.add(q.ProjectID)
 	baseWhere := buildPGTraceBaseFilters(b, q)
 
 	var spanFilters []string
@@ -306,11 +354,11 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 
 	var havingClauses []string
 	if q.Status != 0 {
-		havingClauses = append(havingClauses, "CASE WHEN MAX(CASE WHEN status = 2 THEN 1 ELSE 0 END) > 0 THEN 2 ELSE 1 END = "+b.add(int(q.Status)))
+		havingClauses = append(havingClauses, "CASE WHEN MAX(CASE WHEN spans.status = 2 THEN 1 ELSE 0 END) > 0 THEN 2 ELSE 1 END = "+b.add(int(q.Status)))
 	}
 
 	// Count matching traces before applying cursor.
-	countSQL := `SELECT COUNT(*) FROM (SELECT 1 FROM spans WHERE ` + where + ` GROUP BY trace_id`
+	countSQL := `SELECT COUNT(*) FROM (SELECT 1 FROM spans WHERE ` + where + ` GROUP BY spans.trace_id`
 	if len(havingClauses) > 0 {
 		countSQL += " HAVING " + strings.Join(havingClauses, " AND ")
 	}
@@ -325,9 +373,28 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 		if dir == "ASC" {
 			op = ">"
 		}
-		tsParam := b.add(cursor.Timestamp.UTC())
 		idParam := b.add(cursor.ID)
-		havingClauses = append(havingClauses, fmt.Sprintf(`(MIN(start_time) %s %s OR (MIN(start_time) = %s AND trace_id %s %s))`, op, tsParam, tsParam, op, idParam))
+		switch sortKey {
+		case "total_cost", "duration":
+			if cursor.SortFloat != nil {
+				valParam := b.add(*cursor.SortFloat)
+				havingClauses = append(havingClauses, fmt.Sprintf(`(%s %s %s OR (%s = %s AND spans.trace_id %s %s))`, orderExpr, op, valParam, orderExpr, valParam, op, idParam))
+			} else {
+				tsParam := b.add(cursor.Timestamp.UTC())
+				havingClauses = append(havingClauses, fmt.Sprintf(`(MIN(spans.start_time) %s %s OR (MIN(spans.start_time) = %s AND spans.trace_id %s %s))`, op, tsParam, tsParam, op, idParam))
+			}
+		case "total_tokens", "span_count":
+			if cursor.SortInt != nil {
+				valParam := b.add(*cursor.SortInt)
+				havingClauses = append(havingClauses, fmt.Sprintf(`(%s %s %s OR (%s = %s AND spans.trace_id %s %s))`, orderExpr, op, valParam, orderExpr, valParam, op, idParam))
+			} else {
+				tsParam := b.add(cursor.Timestamp.UTC())
+				havingClauses = append(havingClauses, fmt.Sprintf(`(MIN(spans.start_time) %s %s OR (MIN(spans.start_time) = %s AND spans.trace_id %s %s))`, op, tsParam, tsParam, op, idParam))
+			}
+		default:
+			tsParam := b.add(cursor.Timestamp.UTC())
+			havingClauses = append(havingClauses, fmt.Sprintf(`(MIN(spans.start_time) %s %s OR (MIN(spans.start_time) = %s AND spans.trace_id %s %s))`, op, tsParam, tsParam, op, idParam))
+		}
 	}
 
 	having := ""
@@ -337,42 +404,34 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 	limitParam := b.add(q.PageSize + 1)
 
 	query := `
+		WITH primary_models AS (
+			SELECT trace_id, gen_ai_model, gen_ai_provider,
+				ROW_NUMBER() OVER (PARTITION BY trace_id ORDER BY SUM(gen_ai_cost_usd) DESC) AS rn
+			FROM spans
+			WHERE ` + where + ` AND gen_ai_model != ''
+			GROUP BY trace_id, gen_ai_model, gen_ai_provider
+		)
 		SELECT
-			trace_id,
-			MIN(start_time) AS start_time,
-			MAX(end_time) AS end_time,
+			spans.trace_id,
+			MIN(spans.start_time) AS start_time,
+			MAX(spans.end_time) AS end_time,
 			COUNT(*) AS span_count,
-			SUM(CASE WHEN kind = 1 THEN 1 ELSE 0 END) AS llm_count,
-			COALESCE(SUM(gen_ai_total_tokens), 0) AS total_tokens,
-			COALESCE(SUM(gen_ai_cost_usd), 0) AS total_cost,
-			MAX(CASE WHEN parent_span_id = '' THEN name ELSE '' END) AS root_name,
-			COALESCE((
-				SELECT s2.gen_ai_model FROM spans s2
-				WHERE s2.trace_id = spans.trace_id
-					AND (` + projParam + ` = '' OR s2.project_id = ` + projParam + `)
-					AND s2.gen_ai_model != ''
-				GROUP BY s2.gen_ai_model
-				ORDER BY SUM(s2.gen_ai_cost_usd) DESC
-				LIMIT 1
-			), '') AS primary_model,
-			COALESCE((
-				SELECT s2.gen_ai_provider FROM spans s2
-				WHERE s2.trace_id = spans.trace_id
-					AND (` + projParam + ` = '' OR s2.project_id = ` + projParam + `)
-					AND s2.gen_ai_model != ''
-				GROUP BY s2.gen_ai_model, s2.gen_ai_provider
-				ORDER BY SUM(s2.gen_ai_cost_usd) DESC
-				LIMIT 1
-			), '') AS primary_provider,
-			MAX(CASE WHEN status = 2 THEN 2 ELSE 0 END) AS status,
-			MAX(user_id) AS user_id,
-			MAX(tenant_id) AS tenant_id,
-			MAX(job_id) AS job_id
+			SUM(CASE WHEN spans.kind = 1 THEN 1 ELSE 0 END) AS llm_count,
+			COALESCE(SUM(spans.gen_ai_total_tokens), 0) AS total_tokens,
+			COALESCE(SUM(spans.gen_ai_cost_usd), 0) AS total_cost,
+			MAX(CASE WHEN spans.parent_span_id = '' THEN spans.name ELSE '' END) AS root_name,
+			COALESCE(MAX(pm.gen_ai_model), '') AS primary_model,
+			COALESCE(MAX(pm.gen_ai_provider), '') AS primary_provider,
+			MAX(CASE WHEN spans.status = 2 THEN 2 ELSE 0 END) AS status,
+			MAX(spans.user_id) AS user_id,
+			MAX(spans.tenant_id) AS tenant_id,
+			MAX(spans.job_id) AS job_id
 		FROM spans
+		LEFT JOIN primary_models pm ON pm.trace_id = spans.trace_id AND pm.rn = 1
 		WHERE ` + where + `
-		GROUP BY trace_id
+		GROUP BY spans.trace_id
 		` + having + `
-		ORDER BY ` + orderExpr + ` ` + dir + `, trace_id ` + dir + `
+		ORDER BY ` + orderExpr + ` ` + dir + `, spans.trace_id ` + dir + `
 		LIMIT ` + limitParam
 
 	rows, err := s.pool.Query(ctx, query, b.args...)
@@ -410,10 +469,25 @@ func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage
 	if len(traces) > q.PageSize {
 		traces = traces[:q.PageSize]
 		last := traces[len(traces)-1]
-		nextPageToken = storage.EncodePageCursor(storage.PageCursor{
+		nextCursor := storage.PageCursor{
 			Timestamp: last.StartTime,
 			ID:        last.TraceID,
-		})
+		}
+		switch sortKey {
+		case "total_cost":
+			v := last.TotalCostUSD
+			nextCursor.SortFloat = &v
+		case "duration":
+			v := last.Duration.Seconds()
+			nextCursor.SortFloat = &v
+		case "total_tokens":
+			v := last.TotalTokens
+			nextCursor.SortInt = &v
+		case "span_count":
+			v := int64(last.SpanCount)
+			nextCursor.SortInt = &v
+		}
+		nextPageToken = storage.EncodePageCursor(nextCursor)
 	}
 
 	return &storage.TraceResult{Traces: traces, NextPageToken: nextPageToken, TotalCount: totalCount}, nil

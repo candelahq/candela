@@ -350,7 +350,7 @@ func newBFFHandlerWithProvider(
 				issuer:   cfg.Issuer,
 			},
 		}
-	} else if baseTransport != nil {
+	} else {
 		tokenClient = &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: baseTransport,
@@ -379,7 +379,7 @@ func newBFFHandlerWithProvider(
 
 	allowedOrgs := make(map[string]bool, len(cfg.AllowedOrigins))
 	for _, o := range cfg.AllowedOrigins {
-		if normalized := normalizeOrigin(o); normalized != "" {
+		if normalized := normalizeOrigin(o); normalized != "" && normalized != "*" {
 			allowedOrgs[normalized] = true
 		}
 	}
@@ -506,44 +506,37 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Always clear transient OIDC tx cookie.
-	defer http.SetCookie(w, &http.Cookie{
-		Name:     h.txCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		Secure:   h.cookieSecure(r, h.txCookieName),
-		SameSite: http.SameSiteLaxMode,
-	})
+	fail := func(status int, msg string) {
+		h.clearTxCookie(w, r)
+		writeError(w, status, msg)
+	}
 
 	if oidcErr := r.URL.Query().Get("error"); oidcErr != "" {
 		slog.Warn("bff callback: identity provider returned error", "error", oidcErr)
-		writeError(w, http.StatusUnauthorized, "authentication failed")
+		fail(http.StatusUnauthorized, "authentication failed")
 		return
 	}
 
 	txCookie, err := r.Cookie(h.txCookieName)
 	if err != nil || txCookie.Value == "" {
-		writeError(w, http.StatusBadRequest, "missing login state cookie")
+		fail(http.StatusBadRequest, "missing login state cookie")
 		return
 	}
 	txPayload, err := h.decodeSignedTx(txCookie.Value)
 	if err != nil {
 		slog.Warn("bff callback: invalid login state cookie", "error", err)
-		writeError(w, http.StatusBadRequest, "invalid or expired login state")
+		fail(http.StatusBadRequest, "invalid or expired login state")
 		return
 	}
 
 	gotState := r.URL.Query().Get("state")
 	if !hmac.Equal([]byte(gotState), []byte(txPayload.State)) {
-		writeError(w, http.StatusBadRequest, "state mismatch")
+		fail(http.StatusBadRequest, "state mismatch")
 		return
 	}
 	code := r.URL.Query().Get("code")
 	if code == "" {
-		writeError(w, http.StatusBadRequest, "missing authorization code")
+		fail(http.StatusBadRequest, "missing authorization code")
 		return
 	}
 
@@ -554,43 +547,41 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	token, err := h.oauth2Cfg.Exchange(exCtx, code, oauth2.SetAuthURLParam("code_verifier", txPayload.Verifier))
 	if err != nil {
 		slog.Warn("bff callback: code exchange failed", "error", err)
-		writeError(w, http.StatusUnauthorized, "token exchange failed")
+		fail(http.StatusUnauthorized, "token exchange failed")
 		return
 	}
 
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
-		writeError(w, http.StatusUnauthorized, "missing id_token in token response")
+		fail(http.StatusUnauthorized, "missing id_token in token response")
 		return
 	}
 
 	idToken, err := h.verifier.Verify(r.Context(), rawIDToken)
 	if err != nil {
 		slog.Warn("bff callback: id_token verification failed", "error", err)
-		writeError(w, http.StatusUnauthorized, "invalid id_token")
+		fail(http.StatusUnauthorized, "invalid id_token")
 		return
 	}
 	if !hmac.Equal([]byte(idToken.Nonce), []byte(txPayload.Nonce)) {
-		writeError(w, http.StatusUnauthorized, "nonce mismatch")
+		fail(http.StatusUnauthorized, "nonce mismatch")
 		return
 	}
 
 	var claims map[string]any
 	if err := idToken.Claims(&claims); err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid id_token claims")
+		fail(http.StatusUnauthorized, "invalid id_token claims")
 		return
 	}
 
-	if ev, hasEV := claims["email_verified"]; hasEV {
-		if verified, ok := ev.(bool); ok && !verified {
-			writeError(w, http.StatusForbidden, "email address is not verified")
-			return
-		}
+	if verified, ok := claims["email_verified"].(bool); !ok || !verified {
+		fail(http.StatusForbidden, "email address is not verified")
+		return
 	}
 
 	email := strings.ToLower(strings.TrimSpace(extractClaimString(claims, "email")))
 	if email == "" {
-		writeError(w, http.StatusUnauthorized, "id_token missing email claim")
+		fail(http.StatusUnauthorized, "id_token missing email claim")
 		return
 	}
 
@@ -608,11 +599,11 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			var forbiddenErr *ForbiddenError
 			if errors.As(err, &forbiddenErr) || errors.Is(err, ErrNotRegistered) {
-				writeError(w, http.StatusForbidden, err.Error())
+				fail(http.StatusForbidden, err.Error())
 				return
 			}
 			slog.Error("bff callback: user lookup/provision failed", "email", email, "error", err)
-			writeError(w, http.StatusInternalServerError, "user provisioning failed")
+			fail(http.StatusInternalServerError, "user provisioning failed")
 			return
 		}
 		if rec != nil {
@@ -626,7 +617,7 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	rawSession, err := randomBase64URL(32)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to create session")
+		fail(http.StatusInternalServerError, "failed to create session")
 		return
 	}
 	now := time.Now().UTC()
@@ -640,10 +631,11 @@ func (h *BFFHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.sessions.CreateSession(r.Context(), sess); err != nil {
 		slog.Error("bff callback: failed to persist session", "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to create session")
+		fail(http.StatusInternalServerError, "failed to create session")
 		return
 	}
 
+	h.clearTxCookie(w, r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     h.cfg.CookieName,
 		Value:    rawSession,
@@ -670,19 +662,14 @@ func (h *BFFHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if c, err := r.Cookie(h.cfg.CookieName); err == nil && c.Value != "" {
-		_ = h.sessions.DeleteSession(r.Context(), HashSessionToken(c.Value))
+		if delErr := h.sessions.DeleteSession(r.Context(), HashSessionToken(c.Value)); delErr != nil && !errors.Is(delErr, storage.ErrNotFound) {
+			slog.Error("bff logout: failed to delete session", "error", delErr)
+			writeError(w, http.StatusInternalServerError, "failed to terminate session")
+			return
+		}
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:     h.cfg.CookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		Secure:   h.cookieSecure(r, h.cfg.CookieName),
-		SameSite: http.SameSiteLaxMode,
-	})
+	h.clearCookie(w, r, h.cfg.CookieName)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -703,14 +690,47 @@ func (h *BFFHandler) HandleMe(w http.ResponseWriter, r *http.Request) {
 
 	if c, err := r.Cookie(h.cfg.CookieName); err == nil && c.Value != "" {
 		sess, err := h.sessions.GetSession(r.Context(), HashSessionToken(c.Value))
-		if err == nil && sess != nil {
+		if err != nil {
+			if !errors.Is(err, storage.ErrNotFound) {
+				slog.Error("bff me: session lookup failed", "error", err)
+				writeError(w, http.StatusServiceUnavailable, "session store unavailable")
+				return
+			}
+		} else if sess != nil {
+			role := sess.Role
+			if h.users != nil {
+				rec, uErr := lookupLiveUser(r.Context(), h.users, sess.UserID, sess.Email)
+				if uErr != nil {
+					if errors.Is(uErr, storage.ErrNotFound) {
+						h.clearCookie(w, r, h.cfg.CookieName)
+						w.WriteHeader(http.StatusUnauthorized)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"authenticated": false,
+							"configured":    true,
+						})
+						return
+					}
+					slog.Error("bff me: user lookup failed", "user_id", sess.UserID, "error", uErr)
+					writeError(w, http.StatusServiceUnavailable, "user store unavailable")
+					return
+				}
+				if rec != nil {
+					if rec.Status == storage.StatusInactive {
+						writeError(w, http.StatusForbidden, "user account is inactive")
+						return
+					}
+					if rec.Role != "" {
+						role = rec.Role
+					}
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"authenticated": true,
 				"configured":    true,
 				"user": map[string]any{
 					"id":    sess.UserID,
 					"email": sess.Email,
-					"role":  sess.Role,
+					"role":  role,
 				},
 			})
 			return
@@ -765,6 +785,36 @@ func NewDisabledAuthMeHandler(devMode bool) http.HandlerFunc {
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	}
+}
+
+func (h *BFFHandler) clearTxCookie(w http.ResponseWriter, r *http.Request) {
+	h.clearCookie(w, r, h.txCookieName)
+}
+
+func (h *BFFHandler) clearCookie(w http.ResponseWriter, r *http.Request, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   h.cookieSecure(r, name),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func lookupLiveUser(ctx context.Context, users storage.UserStore, userID, email string) (*storage.UserRecord, error) {
+	if email != "" {
+		rec, err := users.GetUserByEmail(ctx, email)
+		if err == nil || !errors.Is(err, storage.ErrNotFound) || userID == "" || strings.EqualFold(userID, email) {
+			return rec, err
+		}
+	}
+	if userID != "" {
+		return users.GetUser(ctx, userID)
+	}
+	return nil, storage.ErrNotFound
 }
 
 func (h *BFFHandler) cookieSecure(r *http.Request, cookieName string) bool {
@@ -876,7 +926,14 @@ func CheckOriginCSRF(r *http.Request, allowedOrigins []string) error {
 		return fmt.Errorf("csrf check failed: missing Origin or Referer header")
 	}
 
-	if len(allowedOrigins) == 0 {
+	var explicit []string
+	for _, o := range allowedOrigins {
+		if norm := normalizeOrigin(o); norm != "" && norm != "*" {
+			explicit = append(explicit, norm)
+		}
+	}
+
+	if len(explicit) == 0 {
 		if r.Host == "" {
 			return fmt.Errorf("csrf check failed: missing Host")
 		}
@@ -890,9 +947,8 @@ func CheckOriginCSRF(r *http.Request, allowedOrigins []string) error {
 		return fmt.Errorf("csrf check failed: origin %q does not match host", reqOrigin)
 	}
 
-	for _, o := range allowedOrigins {
-		norm := normalizeOrigin(o)
-		if norm == "*" || norm == reqOrigin {
+	for _, norm := range explicit {
+		if norm == reqOrigin {
 			return nil
 		}
 	}
@@ -1030,8 +1086,13 @@ func EnsureProvisionedUser(
 			LimitUSD:   prov.DefaultUserDailyBudgetUSD,
 			PeriodType: "daily",
 		}); bErr != nil {
-			slog.WarnContext(ctx, "auto-provision: failed to set default daily budget",
+			slog.WarnContext(ctx, "auto-provision: failed to set default daily budget, rolling back user",
 				"user_id", newUser.ID, "error", bErr)
+			if delErr := userStore.DeleteUser(ctx, newUser.ID); delErr != nil {
+				slog.WarnContext(ctx, "auto-provision: rollback DeleteUser failed",
+					"user_id", newUser.ID, "error", delErr)
+			}
+			return nil, fmt.Errorf("auto-provision: setting default budget for %s: %w", newUser.ID, bErr)
 		}
 	}
 

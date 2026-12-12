@@ -164,6 +164,7 @@ func (s *Store) GetUser(ctx context.Context, id string) (*storage.UserRecord, er
 	if cached, ok := s.userCache.get(norm); ok {
 		return cached, nil
 	}
+	gen := s.userCache.generation()
 
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, email, display_name, role, status, access_tags, rate_limit, created_at, last_seen_at, last_active_at
@@ -179,7 +180,7 @@ func (s *Store) GetUser(ctx context.Context, id string) (*storage.UserRecord, er
 		return nil, fmt.Errorf("postgres: getting user: %w", err)
 	}
 
-	s.userCache.set(u)
+	s.userCache.setIfGen(u, gen)
 	return cloneUserRecord(u), nil
 }
 
@@ -203,6 +204,7 @@ func (s *Store) GetUsers(ctx context.Context, ids []string) (map[string]*storage
 		return res, nil
 	}
 
+	gen := s.userCache.generation()
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, email, display_name, role, status, access_tags, rate_limit, created_at, last_seen_at, last_active_at
 		FROM users WHERE id = ANY($1)
@@ -218,7 +220,7 @@ func (s *Store) GetUsers(ctx context.Context, ids []string) (map[string]*storage
 			return nil, fmt.Errorf("postgres: scanning user: %w", err)
 		}
 		res[u.ID] = u
-		s.userCache.set(u)
+		s.userCache.setIfGen(u, gen)
 	}
 	return res, rows.Err()
 }
@@ -332,8 +334,8 @@ func (s *Store) TouchLastSeen(ctx context.Context, id string) error {
 	id = normalizeID(id)
 	var email string
 	err := s.pool.QueryRow(ctx, `
-		UPDATE users SET last_seen_at = $1, status = 'active'
-		WHERE id = $2 OR email = $2
+		UPDATE users SET last_seen_at = $1
+		WHERE (id = $2 OR email = $2) AND status = 'active'
 		RETURNING email
 	`, time.Now().UTC(), id).Scan(&email)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -502,7 +504,11 @@ func (s *Store) ResetSpend(ctx context.Context, userID string) error {
 	now := time.Now().In(loc)
 
 	var periodType string
-	_ = s.pool.QueryRow(ctx, `SELECT period_type FROM budgets WHERE user_id = $1`, userID).Scan(&periodType)
+	if err := s.pool.QueryRow(ctx, `SELECT period_type FROM budgets WHERE user_id = $1`, userID).Scan(&periodType); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("postgres: reading budget period type: %w", err)
+		}
+	}
 	if periodType == "" {
 		periodType = "daily"
 	}
@@ -807,7 +813,11 @@ func (s *Store) CheckBudget(ctx context.Context, userID string, estimatedCostUSD
 	}
 
 	var softBlocked bool
-	_ = s.pool.QueryRow(ctx, `SELECT soft_blocked FROM budgets WHERE user_id = $1`, userID).Scan(&softBlocked)
+	if err := s.pool.QueryRow(ctx, `SELECT soft_blocked FROM budgets WHERE user_id = $1`, userID).Scan(&softBlocked); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("postgres: checking soft_blocked: %w", err)
+		}
+	}
 	if softBlocked {
 		return &storage.BudgetCheckResult{
 			Allowed:       false,
@@ -1028,6 +1038,27 @@ func (s *Store) DeductSpend(ctx context.Context, userID string, costUSD float64,
 			}
 		}
 
+		// Also upsert daily YYYY-MM-DD row for weekly/monthly users so GetSpendHistory
+		// returns accurate daily breakdown rows.
+		if periodType != "daily" {
+			dailyKey := now.Format("2006-01-02")
+			if err := ensureUserExistsTx(txCtx, tx, userID); err != nil {
+				return fmt.Errorf("postgres: ensuring user for daily history in deduct tx: %w", err)
+			}
+			if _, err := tx.Exec(txCtx, `
+				INSERT INTO daily_spend (
+					user_id, period_key, limit_usd, spent_usd, tokens_used, all_tokens_used, period_type, updated_at
+				) VALUES ($1, $2, $3, $4, $5, $6, 'daily', $7)
+				ON CONFLICT (user_id, period_key) DO UPDATE SET
+					spent_usd = daily_spend.spent_usd + EXCLUDED.spent_usd,
+					tokens_used = daily_spend.tokens_used + EXCLUDED.tokens_used,
+					all_tokens_used = daily_spend.all_tokens_used + EXCLUDED.all_tokens_used,
+					updated_at = EXCLUDED.updated_at
+			`, userID, dailyKey, limitUSD, budgetCharge, budgetTokens, tokens, nowUTC); err != nil {
+				return fmt.Errorf("postgres: upserting daily history row in deduct tx: %w", err)
+			}
+		}
+
 		for i, d := range grantDeducts {
 			if d <= 0 {
 				continue
@@ -1217,6 +1248,16 @@ func (s *Store) CheckRateLimit(ctx context.Context, userID string) (bool, int, i
 	}
 
 	return count <= limit, count, limit, nil
+}
+
+// CleanupExpiredRateLimits deletes rate_limits rows older than 5 minutes.
+func (s *Store) CleanupExpiredRateLimits(ctx context.Context) (int64, error) {
+	cutoff := time.Now().UTC().Add(-5 * time.Minute)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM rate_limits WHERE updated_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("postgres: cleaning up expired rate limits: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // ──────────────────────────────────────────

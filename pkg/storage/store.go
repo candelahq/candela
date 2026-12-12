@@ -211,6 +211,8 @@ type Trace struct {
 type PageCursor struct {
 	Timestamp time.Time `json:"ts"`
 	ID        string    `json:"id"`
+	SortFloat *float64  `json:"sf,omitempty"`
+	SortInt   *int64    `json:"si,omitempty"`
 }
 
 // EncodePageCursor serializes a cursor to a base64 page token.

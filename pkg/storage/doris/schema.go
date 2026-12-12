@@ -57,15 +57,43 @@ var phiAttributeKeys = map[string]bool{
 	"gen_ai.output.messages": true,
 	"gen_ai.reasoning":       true,
 	"gen_ai.content":         true,
+	"input":                  true,
+	"output":                 true,
+	"prompt":                 true,
+	"completion":             true,
 	"input_content":          true,
 	"output_content":         true,
 	"reasoning_content":      true,
 }
 
+func isDorisPHIKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if phiAttributeKeys[lk] {
+		return true
+	}
+	for _, prefix := range []string{
+		"gen_ai.prompt.",
+		"gen_ai.prompt_",
+		"gen_ai.completion.",
+		"gen_ai.completion_",
+		"input.",
+		"output.",
+		"prompt.",
+		"prompt_",
+		"completion.",
+		"completion_",
+	} {
+		if strings.HasPrefix(lk, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func scrubMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
-		if phiAttributeKeys[strings.ToLower(k)] {
+		if isDorisPHIKey(k) {
 			continue
 		}
 		out[k] = v
@@ -202,14 +230,15 @@ func spanToDorisRow(sp storage.Span) dorisSpanRow {
 	}
 
 	row := dorisSpanRow{
-		StartTime:     st.Format(dorisTimeFormat),
-		SpanID:        sp.SpanID,
-		TraceID:       sp.TraceID,
-		ParentSpanID:  sp.ParentSpanID,
-		Name:          sp.Name,
-		Kind:          formatKindString(sp.Kind),
-		Status:        formatStatusString(sp.Status),
-		StatusMessage: sp.StatusMessage,
+		StartTime:    st.Format(dorisTimeFormat),
+		SpanID:       sp.SpanID,
+		TraceID:      sp.TraceID,
+		ParentSpanID: sp.ParentSpanID,
+		Name:         sp.Name,
+		Kind:         formatKindString(sp.Kind),
+		Status:       formatStatusString(sp.Status),
+		// Zero-PHI: omit free-form status_message in Doris cold storage.
+		StatusMessage: "",
 		EndTime:       et.Format(dorisTimeFormat),
 		DurationMs:    durMs,
 		ProjectID:     sp.ProjectID,

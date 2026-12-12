@@ -7,7 +7,7 @@ const nextConfig: NextConfig = {
 
   // Proxy API calls to the Go backend (runs as a sidecar in the same container).
   async rewrites() {
-    const backendUrl = process.env.BACKEND_URL || "http://localhost:8080";
+    const backendUrl = process.env.BACKEND_URL || "http://localhost:8181";
     return {
       // "beforeFiles" rewrites are checked before pages/public files.
       beforeFiles: [

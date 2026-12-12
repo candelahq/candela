@@ -150,4 +150,65 @@ describe("server-side route guard middleware (BFF OIDC)", () => {
     const cookieRes = await middleware(cookieReq);
     expect(cookieRes.status).toBe(403);
   });
+
+  it("redirects to /login on 401 even when an expired session cookie is present", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ configured: true, authenticated: false }),
+    }) as unknown as typeof fetch;
+
+    const req = new NextRequest("http://localhost:3000/admin/users", {
+      headers: { cookie: "__Host-candela_session=expired-session-id" },
+    });
+    const res = await middleware(req);
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/login?from=%2Fadmin%2Fusers");
+  });
+
+  it("returns 403 Access Denied when /auth/me returns 403 or 5xx with credentials", async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+    }) as unknown as typeof fetch;
+
+    const forbiddenRes = await middleware(new NextRequest("http://localhost:3000/admin/users"));
+    expect(forbiddenRes.status).toBe(403);
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 500,
+    }) as unknown as typeof fetch;
+
+    const serverErrRes = await middleware(
+      new NextRequest("http://localhost:3000/admin/users", {
+        headers: { cookie: "__Host-candela_session=opaque-session" },
+      }),
+    );
+    expect(serverErrRes.status).toBe(403);
+  });
+
+  it("defaults BACKEND_URL to http://localhost:8181 when unset", async () => {
+    delete process.env.BACKEND_URL;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        configured: true,
+        authenticated: true,
+        user: { id: "admin@example.com", email: "admin@example.com", role: "admin" },
+      }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const res = await middleware(
+      new NextRequest("http://localhost:3000/admin/users", {
+        headers: { cookie: "__Host-candela_session=opaque-session" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://localhost:8181/auth/me",
+      expect.any(Object),
+    );
+  });
 });

@@ -30,17 +30,14 @@ storage:
     table: "spans"
     location: "${CANDELA_BQ_LOCATION:-US}"
   postgres:
-    dsn: "${CANDELA_POSTGRES_DSN:-}"
     max_conns: ${CANDELA_POSTGRES_MAX_CONNS:-8}
     retention_days: ${CANDELA_POSTGRES_RETENTION_DAYS:-7}
     include_content: ${CANDELA_PROXY_INCLUDE_CONTENT:-false}
   doris:
     fe_url: "${CANDELA_DORIS_FE_URL:-}"
-    reader_dsn: "${CANDELA_DORIS_READER_DSN:-}"
     database: "${CANDELA_DORIS_DATABASE:-candela}"
     table: "${CANDELA_DORIS_TABLE:-llm_spans}"
     username: "${CANDELA_DORIS_USERNAME:-}"
-    password: "${CANDELA_DORIS_PASSWORD:-}"
     allowed_be_host_pattern: "${CANDELA_DORIS_ALLOWED_BE_HOST_PATTERN:-}"
     hot_window_days: ${CANDELA_DORIS_HOT_WINDOW_DAYS:-7}
 

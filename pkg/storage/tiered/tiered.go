@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/candelahq/candela/pkg/storage"
@@ -75,28 +77,101 @@ func (s *Store) readerForStart(startTime time.Time) storage.SpanReader {
 }
 
 // IngestSpans writes spans to hot storage and (if configured) cold Stream Load.
+// Cold-tier failures are logged as warnings so backfill recovers them without
+// tripping the processor circuit breaker or blocking hot PostgreSQL writes.
 func (s *Store) IngestSpans(ctx context.Context, spans []storage.Span) error {
 	if err := s.hot.IngestSpans(ctx, spans); err != nil {
 		return err
 	}
 	if s.coldWriter != nil {
 		if err := s.coldWriter.IngestSpans(ctx, spans); err != nil {
-			return fmt.Errorf("tiered cold ingest: %w", err)
+			slog.WarnContext(ctx, "tiered: cold ingest failed (backfill will recover)", "error", err, "spans", len(spans))
 		}
 	}
 	return nil
 }
 
-// GetTrace queries the hot tier first and falls back to cold storage when not found.
+// GetTrace queries the hot tier first, falling back to cold storage when not found
+// or merging cold spans when the hot trace lacks a root span across a hot-window boundary.
 func (s *Store) GetTrace(ctx context.Context, traceID string) (*storage.Trace, error) {
 	tr, err := s.hot.GetTrace(ctx, traceID)
-	if err == nil {
-		return tr, nil
+	if err != nil {
+		if s.coldReader != nil && errors.Is(err, storage.ErrNotFound) {
+			return s.coldReader.GetTrace(ctx, traceID)
+		}
+		return nil, err
 	}
-	if s.coldReader != nil && errors.Is(err, storage.ErrNotFound) {
-		return s.coldReader.GetTrace(ctx, traceID)
+	if tr != nil && !hasRootSpan(tr.Spans) && s.coldReader != nil {
+		if coldTr, coldErr := s.coldReader.GetTrace(ctx, traceID); coldErr == nil && coldTr != nil && len(coldTr.Spans) > 0 {
+			return mergeTraces(traceID, tr, coldTr), nil
+		}
 	}
-	return nil, err
+	return tr, nil
+}
+
+func hasRootSpan(spans []storage.Span) bool {
+	for _, sp := range spans {
+		if sp.ParentSpanID == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeTraces(traceID string, hotTr, coldTr *storage.Trace) *storage.Trace {
+	seen := make(map[string]struct{}, len(hotTr.Spans)+len(coldTr.Spans))
+	merged := make([]storage.Span, 0, len(hotTr.Spans)+len(coldTr.Spans))
+	for _, sp := range hotTr.Spans {
+		seen[sp.SpanID] = struct{}{}
+		merged = append(merged, sp)
+	}
+	for _, sp := range coldTr.Spans {
+		if _, ok := seen[sp.SpanID]; ok {
+			continue
+		}
+		seen[sp.SpanID] = struct{}{}
+		merged = append(merged, sp)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if !merged[i].StartTime.Equal(merged[j].StartTime) {
+			return merged[i].StartTime.Before(merged[j].StartTime)
+		}
+		return merged[i].SpanID < merged[j].SpanID
+	})
+	if len(merged) == 0 {
+		return hotTr
+	}
+	out := &storage.Trace{
+		TraceID:     traceID,
+		StartTime:   merged[0].StartTime,
+		EndTime:     merged[0].EndTime,
+		ProjectID:   merged[0].ProjectID,
+		Environment: merged[0].Environment,
+		SpanCount:   len(merged),
+		Spans:       merged,
+		UserID:      merged[0].UserID,
+		SessionID:   merged[0].SessionID,
+		TenantID:    merged[0].TenantID,
+		JobID:       merged[0].JobID,
+		TraceGroup:  merged[0].TraceGroup,
+	}
+	for _, sp := range merged {
+		if sp.StartTime.Before(out.StartTime) {
+			out.StartTime = sp.StartTime
+		}
+		if sp.EndTime.After(out.EndTime) {
+			out.EndTime = sp.EndTime
+		}
+		if sp.ParentSpanID == "" {
+			out.RootSpanName = sp.Name
+		}
+		if sp.GenAI != nil {
+			out.TotalTokens += sp.GenAI.TotalTokens
+			out.TotalCostUSD += sp.GenAI.CostUSD
+		}
+	}
+	out.Duration = out.EndTime.Sub(out.StartTime)
+	return out
 }
 
 func (s *Store) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage.TraceResult, error) {

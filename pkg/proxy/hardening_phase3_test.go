@@ -192,33 +192,41 @@ func TestProxyMetrics_WiredIntoProxy(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Wait for async span creation to record tokens & cost.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(submitter.getSpans()) > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// Give buildSpan a moment after SubmitBatch to record metrics.
-	time.Sleep(30 * time.Millisecond)
-
-	families, err := reg.Gather()
-	if err != nil {
-		t.Fatalf("reg.Gather: %v", err)
-	}
-	seen := make(map[string]bool)
-	for _, f := range families {
-		seen[f.GetName()] = true
-	}
-	for _, name := range []string{
+	// Wait for async span creation to record spans and metrics.
+	expectedMetrics := []string{
 		"candela_proxy_request_total",
 		"candela_proxy_request_active",
 		"candela_proxy_tokens_processed_total",
 		"candela_proxy_prompt_tokens_total",
 		"candela_proxy_cache_read_tokens_total",
 		"candela_proxy_cost_usd_USD_total",
-	} {
+	}
+	var seen map[string]bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		families, gatherErr := reg.Gather()
+		if gatherErr != nil {
+			t.Fatalf("reg.Gather: %v", gatherErr)
+		}
+		seen = make(map[string]bool, len(families))
+		for _, f := range families {
+			seen[f.GetName()] = true
+		}
+		allFound := len(submitter.getSpans()) > 0
+		if allFound {
+			for _, name := range expectedMetrics {
+				if !seen[name] {
+					allFound = false
+					break
+				}
+			}
+		}
+		if allFound {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, name := range expectedMetrics {
 		if !seen[name] {
 			t.Errorf("expected metric %q to be recorded; got %v", name, seen)
 		}

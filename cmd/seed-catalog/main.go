@@ -44,7 +44,7 @@ func main() {
 		backendDefault = "firestore"
 	}
 	backend := flag.String("backend", backendDefault, "Catalog backend: firestore or postgres")
-	dsn := flag.String("dsn", os.Getenv("CANDELA_POSTGRES_DSN"), "PostgreSQL DSN (for --backend=postgres)")
+	dsn := flag.String("dsn", "", "PostgreSQL DSN (for --backend=postgres; defaults to CANDELA_POSTGRES_DSN)")
 	projectID := flag.String("project-id", "", "GCP Project ID (required for --backend=firestore)")
 	databaseID := flag.String("database-id", "(default)", "Firestore database ID")
 	collection := flag.String("collection", "model_catalog", "Firestore collection name")
@@ -52,6 +52,10 @@ func main() {
 	merge := flag.Bool("merge", false, "Skip existing entries instead of overwriting (upsert only new)")
 	dryRun := flag.Bool("dry-run", false, "Print entries without writing to catalog store")
 	flag.Parse()
+
+	if *dsn == "" {
+		*dsn = os.Getenv("CANDELA_POSTGRES_DSN")
+	}
 
 	if err := validateSeedFlags(*backend, *dsn, *projectID, *dryRun); err != nil {
 		log.Fatal(err)

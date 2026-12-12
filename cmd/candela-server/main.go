@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -522,6 +523,9 @@ func main() {
 
 	cliFlags, err := parseCLIFlags(os.Args[1:])
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		slog.Error("invalid CLI flags", "error", err)
 		os.Exit(1)
 	}
@@ -822,6 +826,40 @@ func main() {
 		defer func() { _ = sqStore.Close() }()
 		userStore = sqStore
 		slog.Info("SQLite UserStore initialized", "path", userDbPath)
+	}
+
+	if pgStore != nil {
+		pgCleanupCtx, pgCleanupCancel := context.WithCancel(context.Background())
+		var pgCleanupWG sync.WaitGroup
+		pgCleanupWG.Add(1)
+		go func() {
+			defer pgCleanupWG.Done()
+			ticker := time.NewTicker(15 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-pgCleanupCtx.Done():
+					return
+				case <-ticker.C:
+					runCtx, runCancel := context.WithTimeout(pgCleanupCtx, 30*time.Second)
+					if n, err := pgStore.DeleteExpiredSessions(runCtx); err != nil {
+						slog.Warn("postgres: expired session cleanup failed", "error", err)
+					} else if n > 0 {
+						slog.Debug("postgres: cleaned expired sessions", "deleted", n)
+					}
+					if n, err := pgStore.CleanupExpiredRateLimits(runCtx); err != nil {
+						slog.Warn("postgres: expired rate limit cleanup failed", "error", err)
+					} else if n > 0 {
+						slog.Debug("postgres: cleaned expired rate limits", "deleted", n)
+					}
+					runCancel()
+				}
+			}
+		}()
+		defer func() {
+			pgCleanupCancel()
+			pgCleanupWG.Wait()
+		}()
 	}
 
 	if userStore != nil {
@@ -1280,7 +1318,7 @@ func main() {
 
 			compatModels := buildCompatModels(initialCatalogEntries)
 
-			if len(compatModels) > 0 {
+			if len(compatModels) > 0 || cfg.Catalog.Backend == "postgres" || cfg.Catalog.Backend == "firestore" {
 				llmProxy.RegisterCompatRoutes(mux, compatModels)
 				slog.Info("📋 /v1/models endpoint registered", "models", len(compatModels))
 			}
@@ -1370,7 +1408,7 @@ func main() {
 	var userAuth auth.UserAuthorizer
 	if userStore != nil {
 		userAuth = func(ctx context.Context, email string) error {
-			_, err := userStore.GetUserByEmail(ctx, email)
+			rec, err := userStore.GetUserByEmail(ctx, email)
 			if err != nil {
 				// Distinguish "not found" from transient errors so the
 				// middleware can return 403 vs 500 appropriately.
@@ -1378,6 +1416,9 @@ func main() {
 					return fmt.Errorf("%w: %s", auth.ErrNotRegistered, email)
 				}
 				return err // transient — will trigger 500
+			}
+			if rec != nil && rec.Status == storage.StatusInactive {
+				return &auth.ForbiddenError{Message: "user account is inactive"}
 			}
 			return nil
 		}
@@ -1428,7 +1469,7 @@ func main() {
 	}
 
 	var authedMux http.Handler
-	if len(cfg.Auth.Resolvers) > 0 || cfg.Auth.BFF.Enabled || cfg.Auth.AutoProvisionUsers {
+	if len(cfg.Auth.Resolvers) > 0 || cfg.Auth.BFF.Enabled {
 		var chain *auth.ResolverChain
 		if len(cfg.Auth.Resolvers) > 0 {
 			var err error
@@ -1776,20 +1817,6 @@ func initStorageWithPG(cfg *Config) (*pgstore.Store, storage.SpanReader, []stora
 			closers = append(closers, func() { _ = dr.Close() })
 		}
 
-		if dw != nil {
-			backfillInterval, err := parseOptionalDuration(cfg.Storage.Doris.BackfillInterval, "storage.doris.backfill_interval")
-			if err != nil {
-				cleanupOnErr()
-				return nil, nil, nil, nil, err
-			}
-			bf := dorisstore.NewBackfillWorker(store, dw, dorisstore.BackfillConfig{
-				PollInterval: backfillInterval,
-				BatchSize:    cfg.Storage.Doris.BackfillBatchSize,
-			})
-			bf.Start()
-			closers = append(closers, bf.Stop)
-		}
-
 		var coldReader storage.SpanReader
 		if dr != nil {
 			coldReader = dr
@@ -1811,6 +1838,30 @@ func initStorageWithPG(cfg *Config) (*pgstore.Store, storage.SpanReader, []stora
 		reader = tStore
 		writers = append(writers, tStore)
 		closers = append(closers, func() { _ = tStore.Close() })
+
+		if dw != nil {
+			backfillInterval, err := parseOptionalDuration(cfg.Storage.Doris.BackfillInterval, "storage.doris.backfill_interval")
+			if err != nil {
+				cleanupOnErr()
+				return nil, nil, nil, nil, err
+			}
+			bfCfg := cfg.Storage.Doris
+			bfCfg.GroupCommit = "sync_mode"
+			bfDW, err := newDorisWriterFromConfig(bfCfg)
+			if err != nil {
+				cleanupOnErr()
+				return nil, nil, nil, nil, err
+			}
+			closers = append(closers, func() { _ = bfDW.Close() })
+
+			bf := dorisstore.NewBackfillWorker(store, bfDW, dorisstore.BackfillConfig{
+				PollInterval: backfillInterval,
+				BatchSize:    cfg.Storage.Doris.BackfillBatchSize,
+			})
+			bf.Start()
+			// Registered after tStore.Close() and bfDW.Close() so LIFO stops backfill first.
+			closers = append(closers, bf.Stop)
+		}
 	default:
 		return nil, nil, nil, nil, fmt.Errorf("unknown storage backend: %s", cfg.Storage.Backend)
 	}
@@ -2129,7 +2180,7 @@ func applyResolverEnvOverrides(cfg *Config) {
 				}
 			}
 		}
-		if !found && oidcIssuer != "" {
+		if !found && oidcIssuer != "" && oidcAudience != "" {
 			cfg.Auth.Resolvers = append(cfg.Auth.Resolvers, auth.ResolverEntry{
 				Type:     "oidc",
 				Issuer:   oidcIssuer,
@@ -2178,6 +2229,10 @@ func parseCLIFlags(args []string) (cliFlags, error) {
 	fs.StringVar(&f.backend, "backend", "", "Storage backend (duckdb, sqlite, bigquery, postgres, doris, tiered)")
 	fs.StringVar(&f.adminAddr, "admin-addr", "", "Admin/metrics HTTP listen address (e.g. :9090)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(os.Stderr)
+			fs.Usage()
+		}
 		return cliFlags{}, err
 	}
 	return f, nil
@@ -2219,7 +2274,7 @@ func loadConfigFromPath(explicitPath string) (*Config, error) {
 
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && explicitPath == "" {
 			// No config file — use defaults (DuckDB, port 8181).
 			slog.Warn("config file not found, using defaults", "path", cfgPath)
 			return parseConfig(nil)
@@ -2299,18 +2354,12 @@ func corsMiddleware(next http.Handler, origins []string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 
-		if allowAll && origin != "" {
-			// Reflect the request origin instead of "*" because the CORS spec
-			// forbids wildcard when credentials (Authorization/Cookie) are in play (#659).
+		if allowed[origin] && origin != "*" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")
 		} else if allowAll {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
-		} else if allowed[origin] {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Add("Vary", "Origin")
 		}
 
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")

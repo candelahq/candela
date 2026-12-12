@@ -124,7 +124,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   );
   const hasBearer = authHeader.startsWith("Bearer ");
 
-  const backendUrl = process.env.BACKEND_URL || "http://localhost:8080";
+  const backendUrl = process.env.BACKEND_URL || "http://localhost:8181";
   const forwardHeaders: Record<string, string> = {};
   if (cookieHeader) {
     forwardHeaders.cookie = cookieHeader;
@@ -140,7 +140,14 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
       cache: "no-store",
     });
 
+    if (res.status === 401) {
+      return redirectToLogin(request, pathname);
+    }
+
     if (!res.ok) {
+      if (res.status === 403) {
+        return renderAccessDenied();
+      }
       if (!hasSessionCookie && !hasBearer) {
         return redirectToLogin(request, pathname);
       }

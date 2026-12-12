@@ -28,7 +28,8 @@ export const authInterceptor: Interceptor = (next) => async (req) => {
       typeof window !== "undefined" &&
       window.location.pathname !== "/login"
     ) {
-      authNavigation.redirect("/login");
+      const target = `${window.location.pathname}${window.location.search}`;
+      authNavigation.redirect(`/login?from=${encodeURIComponent(target)}`);
     }
     throw err;
   }

@@ -12,6 +12,7 @@ import (
 type stubStore struct {
 	name          string
 	ingested      []storage.Span
+	ingestErr     error
 	traces        map[string]*storage.Trace
 	queryCalls    int
 	searchCalls   int
@@ -23,6 +24,9 @@ type stubStore struct {
 }
 
 func (s *stubStore) IngestSpans(_ context.Context, spans []storage.Span) error {
+	if s.ingestErr != nil {
+		return s.ingestErr
+	}
 	s.ingested = append(s.ingested, spans...)
 	return nil
 }
@@ -137,5 +141,83 @@ func TestTiered_RoutingByHotWindow(t *testing.T) {
 	_, _ = ts.GetUsageSummary(ctx, storage.UsageQuery{StartTime: now.Add(-14 * 24 * time.Hour), EndTime: now})
 	if cold.queryCalls != 1 || cold.searchCalls != 1 || cold.usageCalls != 1 {
 		t.Errorf("expected >7d/cross-boundary queries on cold, got %+v", cold)
+	}
+}
+
+func TestTiered_ColdIngestFailureDoesNotFailHotAndMergesSplitTrace(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	hot := &stubStore{
+		name: "hot",
+		traces: map[string]*storage.Trace{
+			"split-trace": {
+				TraceID: "split-trace",
+				Spans: []storage.Span{
+					{
+						SpanID:       "child-1",
+						TraceID:      "split-trace",
+						ParentSpanID: "root-1",
+						Name:         "child.call",
+						StartTime:    now,
+						EndTime:      now.Add(10 * time.Millisecond),
+						GenAI:        &storage.GenAIAttributes{TotalTokens: 20, CostUSD: 0.01},
+					},
+				},
+			},
+		},
+	}
+	cold := &stubStore{
+		name:      "cold",
+		ingestErr: fmt.Errorf("doris 503"),
+		traces: map[string]*storage.Trace{
+			"split-trace": {
+				TraceID: "split-trace",
+				Spans: []storage.Span{
+					{
+						SpanID:       "root-1",
+						TraceID:      "split-trace",
+						ParentSpanID: "",
+						Name:         "agent.root",
+						StartTime:    now.Add(-8 * 24 * time.Hour),
+						EndTime:      now.Add(10 * time.Millisecond),
+					},
+					{
+						SpanID:       "child-1",
+						TraceID:      "split-trace",
+						ParentSpanID: "root-1",
+						Name:         "child.call.cold",
+						StartTime:    now,
+						EndTime:      now.Add(10 * time.Millisecond),
+					},
+				},
+			},
+		},
+	}
+
+	ts, err := New(Config{Hot: hot, ColdReader: cold, ColdWriter: cold, HotWindowDays: 7})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Cold ingest error must be swallowed (logged as warning) when hot succeeds.
+	if err := ts.IngestSpans(context.Background(), []storage.Span{{SpanID: "s1"}}); err != nil {
+		t.Fatalf("IngestSpans should succeed when hot succeeds despite cold error, got: %v", err)
+	}
+	if len(hot.ingested) != 1 {
+		t.Fatalf("hot ingested = %d, want 1", len(hot.ingested))
+	}
+
+	// Split trace missing root in hot merges deduplicated spans from cold.
+	merged, err := ts.GetTrace(context.Background(), "split-trace")
+	if err != nil {
+		t.Fatalf("GetTrace split-trace: %v", err)
+	}
+	if merged.SpanCount != 2 || len(merged.Spans) != 2 {
+		t.Fatalf("expected 2 merged spans, got %d", merged.SpanCount)
+	}
+	if merged.RootSpanName != "agent.root" {
+		t.Errorf("RootSpanName = %q, want agent.root", merged.RootSpanName)
+	}
+	if merged.Spans[1].Name != "child.call" {
+		t.Errorf("expected hot span copy to win deduplication, got %q", merged.Spans[1].Name)
 	}
 }

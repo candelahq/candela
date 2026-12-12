@@ -33,8 +33,8 @@ func (o *SpendOutbox) Enqueue(ctx context.Context, rec storage.SpendRecord) erro
 		}
 		rec.ID = hex.EncodeToString(b)
 	}
-	if rec.CostUSD < 0 {
-		return fmt.Errorf("postgres spend_outbox: rejecting negative cost: %f", rec.CostUSD)
+	if rec.CostUSD < 0 || rec.CostUSD > 1000 {
+		return fmt.Errorf("postgres spend_outbox: rejecting out-of-range cost: %f", rec.CostUSD)
 	}
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
@@ -55,13 +55,21 @@ func (o *SpendOutbox) Peek(ctx context.Context, limit int) ([]storage.SpendRecor
 	if limit <= 0 {
 		limit = 100
 	}
+	now := time.Now().UTC()
+	leaseUntil := now.Add(60 * time.Second)
+
 	rows, err := o.pool.Query(ctx, `
-		SELECT id, user_id, task_id, cost_usd, tokens, attempt_count, created_at
-		FROM spend_outbox
-		WHERE next_retry_at <= $1
-		ORDER BY created_at ASC
-		LIMIT $2
-	`, time.Now().UTC(), limit)
+		UPDATE spend_outbox
+		SET next_retry_at = $1
+		WHERE id IN (
+			SELECT id FROM spend_outbox
+			WHERE next_retry_at <= $2 AND cost_usd >= 0 AND cost_usd <= 1000
+			ORDER BY created_at ASC
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id, user_id, task_id, cost_usd, tokens, attempt_count, created_at
+	`, leaseUntil, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres spend_outbox: peek: %w", err)
 	}
@@ -74,14 +82,32 @@ func (o *SpendOutbox) Peek(ctx context.Context, limit int) ([]storage.SpendRecor
 			return nil, fmt.Errorf("postgres spend_outbox: scan: %w", err)
 		}
 		rec.CreatedAt = rec.CreatedAt.UTC()
-		if rec.CostUSD < 0 || rec.CostUSD > 1000 {
-			slog.Error("postgres spend_outbox: rejecting anomalous cost record",
-				"id", rec.ID, "user_id", rec.UserID, "cost_usd", rec.CostUSD)
-			continue
-		}
 		records = append(records, rec)
 	}
-	return records, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Quarantine/log any anomalous rows separately so they never starve valid records.
+	anomRows, anomErr := o.pool.Query(ctx, `
+		UPDATE spend_outbox
+		SET next_retry_at = $1
+		WHERE next_retry_at <= $2 AND (cost_usd < 0 OR cost_usd > 1000)
+		RETURNING id, user_id, cost_usd
+	`, now.Add(365*24*time.Hour), now)
+	if anomErr == nil {
+		defer anomRows.Close()
+		for anomRows.Next() {
+			var id, uid string
+			var cost float64
+			if scanErr := anomRows.Scan(&id, &uid, &cost); scanErr == nil {
+				slog.Error("postgres spend_outbox: quarantined anomalous cost record",
+					"id", id, "user_id", uid, "cost_usd", cost)
+			}
+		}
+	}
+
+	return records, nil
 }
 
 func (o *SpendOutbox) Delete(ctx context.Context, ids []string) error {

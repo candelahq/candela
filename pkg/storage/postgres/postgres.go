@@ -256,6 +256,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 type userTTLCache struct {
 	mu      sync.RWMutex
 	ttl     time.Duration
+	gen     uint64
 	entries map[string]cachedUser
 }
 
@@ -269,6 +270,16 @@ func newUserTTLCache(ttl time.Duration) *userTTLCache {
 		ttl:     ttl,
 		entries: make(map[string]cachedUser),
 	}
+}
+
+func (c *userTTLCache) generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	g := c.gen
+	c.mu.RUnlock()
+	return g
 }
 
 func (c *userTTLCache) get(key string) (*storage.UserRecord, bool) {
@@ -296,16 +307,31 @@ func (c *userTTLCache) set(u *storage.UserRecord) {
 	if c == nil || c.ttl <= 0 || u == nil {
 		return
 	}
+	c.mu.Lock()
+	c.setLocked(u)
+	c.mu.Unlock()
+}
+
+func (c *userTTLCache) setIfGen(u *storage.UserRecord, expectedGen uint64) {
+	if c == nil || c.ttl <= 0 || u == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.gen == expectedGen {
+		c.setLocked(u)
+	}
+	c.mu.Unlock()
+}
+
+func (c *userTTLCache) setLocked(u *storage.UserRecord) {
 	exp := time.Now().Add(c.ttl)
 	cloned := cloneUserRecord(u)
-	c.mu.Lock()
 	if u.ID != "" {
 		c.entries[normalizeID(u.ID)] = cachedUser{record: cloned, expiresAt: exp}
 	}
 	if u.Email != "" {
 		c.entries[normalizeID(u.Email)] = cachedUser{record: cloneUserRecord(cloned), expiresAt: exp}
 	}
-	c.mu.Unlock()
 }
 
 func (c *userTTLCache) invalidate(keys ...string) {
@@ -313,6 +339,7 @@ func (c *userTTLCache) invalidate(keys ...string) {
 		return
 	}
 	c.mu.Lock()
+	c.gen++
 	for _, k := range keys {
 		if k != "" {
 			delete(c.entries, normalizeID(k))

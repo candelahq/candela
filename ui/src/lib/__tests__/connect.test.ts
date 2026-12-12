@@ -11,7 +11,7 @@ describe("connect authInterceptor (BFF cookie mode)", () => {
     stream: false,
     service: { typeName: "candela.v1.UserService" },
     method: { name: "GetCurrentUser", I: {} as unknown, O: {} as unknown, kind: 0 },
-    url: "http://localhost:8080/candela.v1.UserService/GetCurrentUser",
+    url: "http://localhost:8181/candela.v1.UserService/GetCurrentUser",
     init: {},
     header: new Headers(),
     message: {} as AnyMessage,
@@ -30,15 +30,18 @@ describe("connect authInterceptor (BFF cookie mode)", () => {
     expect(res).toEqual({ message: { ok: true } });
   });
 
-  it("redirects to /login and rethrows on Code.Unauthenticated", async () => {
+  it("redirects to /login?from=... and rethrows on Code.Unauthenticated", async () => {
     const redirectSpy = vi.spyOn(authNavigation, "redirect").mockImplementation(() => {});
+    const originalUrl = window.location.pathname + window.location.search;
+    window.history.replaceState({}, "", "/traces?model=gpt-4o");
     const req = createFakeRequest();
     const next = vi.fn().mockRejectedValue(new ConnectError("session expired", Code.Unauthenticated));
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await expect(authInterceptor(next)(req as any)).rejects.toThrow(ConnectError);
-    expect(redirectSpy).toHaveBeenCalledWith("/login");
+    expect(redirectSpy).toHaveBeenCalledWith("/login?from=%2Ftraces%3Fmodel%3Dgpt-4o");
 
+    window.history.replaceState({}, "", originalUrl || "/");
     redirectSpy.mockRestore();
   });
 

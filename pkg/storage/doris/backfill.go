@@ -119,7 +119,13 @@ func (w *BackfillWorker) RunOnce(ctx context.Context) (int, error) {
 	if err := w.target.IngestSpans(ctx, spans); err != nil {
 		return 0, fmt.Errorf("doris backfill: ingesting spans: %w", err)
 	}
-	if err := w.target.Flush(ctx); err != nil {
+	if sf, ok := w.target.(interface {
+		FlushWithGroupCommit(context.Context, string) error
+	}); ok {
+		if err := sf.FlushWithGroupCommit(ctx, "sync_mode"); err != nil {
+			return 0, fmt.Errorf("doris backfill: flushing spans: %w", err)
+		}
+	} else if err := w.target.Flush(ctx); err != nil {
 		return 0, fmt.Errorf("doris backfill: flushing spans: %w", err)
 	}
 

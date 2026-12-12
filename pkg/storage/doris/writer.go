@@ -55,7 +55,7 @@ type Writer struct {
 	buf       bytes.Buffer
 	rowCount  int
 	closed    bool
-	flushMu   sync.Mutex
+	flushSem  chan struct{}
 	stopCh    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -112,6 +112,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		streamLoadURL: fmt.Sprintf("%s/api/%s/%s/_stream_load", parsedFE.String(), db, table),
 		authHeader:    authHdr,
 		feHostPort:    parsedFE.Host,
+		flushSem:      make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 	}
 
@@ -120,6 +121,9 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("doris stream load: stopped after %d redirects", len(via))
+			}
+			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("doris stream load: refusing https-to-%s redirect downgrade", req.URL.Scheme)
 			}
 			if !w.isAllowedRedirectTarget(req.URL.Host) {
 				return fmt.Errorf("doris stream load: redirect to disallowed host %q", req.URL.Host)
@@ -205,6 +209,7 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 	}
 
 	var payload []byte
+	var rows int
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -213,43 +218,104 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 	w.buf.Write(encoded.Bytes())
 	w.rowCount += len(spans)
 	if w.rowCount >= w.cfg.FlushRows || w.buf.Len() >= w.cfg.FlushBytes {
-		payload = w.drainLocked()
+		payload, rows = w.drainLocked()
 	}
 	w.mu.Unlock()
 
 	if len(payload) > 0 {
-		return w.sendWithLock(ctx, payload)
+		return w.sendWithLock(ctx, payload, rows, w.cfg.GroupCommit)
 	}
 	return nil
 }
 
-// Flush immediately sends any buffered spans via Doris Stream Load.
+// Flush immediately sends any buffered spans via Doris Stream Load, serializing
+// behind any in-flight flush so callers do not return before prior sends finish.
 func (w *Writer) Flush(ctx context.Context) error {
+	return w.FlushWithGroupCommit(ctx, w.cfg.GroupCommit)
+}
+
+// FlushWithGroupCommit flushes buffered spans using an explicit group_commit header
+// (e.g., "sync_mode" for durable backfill cursor advancement).
+func (w *Writer) FlushWithGroupCommit(ctx context.Context, groupCommit string) error {
+	if err := w.acquireFlushSem(ctx); err != nil {
+		return err
+	}
+	defer w.releaseFlushSem()
+
 	w.mu.Lock()
-	payload := w.drainLocked()
+	payload, rows := w.drainLocked()
 	w.mu.Unlock()
 	if len(payload) == 0 {
 		return nil
 	}
-	return w.sendWithLock(ctx, payload)
+	if err := w.sendStreamLoad(ctx, payload, groupCommit); err != nil {
+		w.requeue(payload, rows)
+		return err
+	}
+	return nil
 }
 
-func (w *Writer) drainLocked() []byte {
+func (w *Writer) drainLocked() ([]byte, int) {
 	if w.buf.Len() == 0 {
 		w.rowCount = 0
-		return nil
+		return nil, 0
 	}
 	out := make([]byte, w.buf.Len())
 	copy(out, w.buf.Bytes())
+	rows := w.rowCount
 	w.buf.Reset()
 	w.rowCount = 0
-	return out
+	return out, rows
 }
 
-func (w *Writer) sendWithLock(ctx context.Context, payload []byte) error {
-	w.flushMu.Lock()
-	defer w.flushMu.Unlock()
-	return w.sendStreamLoad(ctx, payload)
+func (w *Writer) requeue(payload []byte, rows int) {
+	if len(payload) == 0 {
+		return
+	}
+	maxBuf := 4 * w.cfg.FlushBytes
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Len()+len(payload) > maxBuf {
+		slog.Warn("doris writer: dropping failed payload (buffer cap exceeded)",
+			"payload_bytes", len(payload), "buffered_bytes", w.buf.Len(), "max_bytes", maxBuf)
+		return
+	}
+	if w.buf.Len() == 0 {
+		w.buf.Write(payload)
+	} else {
+		existing := make([]byte, w.buf.Len())
+		copy(existing, w.buf.Bytes())
+		w.buf.Reset()
+		w.buf.Write(payload)
+		w.buf.Write(existing)
+	}
+	w.rowCount += rows
+}
+
+func (w *Writer) acquireFlushSem(ctx context.Context) error {
+	select {
+	case w.flushSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *Writer) releaseFlushSem() {
+	<-w.flushSem
+}
+
+func (w *Writer) sendWithLock(ctx context.Context, payload []byte, rows int, groupCommit string) error {
+	if err := w.acquireFlushSem(ctx); err != nil {
+		w.requeue(payload, rows)
+		return err
+	}
+	defer w.releaseFlushSem()
+	if err := w.sendStreamLoad(ctx, payload, groupCommit); err != nil {
+		w.requeue(payload, rows)
+		return err
+	}
+	return nil
 }
 
 type streamLoadResp struct {
@@ -258,7 +324,7 @@ type streamLoadResp struct {
 	ErrorURL string `json:"ErrorURL"`
 }
 
-func (w *Writer) sendStreamLoad(ctx context.Context, payload []byte) error {
+func (w *Writer) sendStreamLoad(ctx context.Context, payload []byte, groupCommit string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, w.streamLoadURL, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("doris stream load: creating request: %w", err)
@@ -272,8 +338,11 @@ func (w *Writer) sendStreamLoad(ctx context.Context, payload []byte) error {
 	req.Header.Set("Expect", "100-continue")
 	req.Header.Set("format", "json")
 	req.Header.Set("read_json_by_line", "true")
-	if w.cfg.GroupCommit != "" {
-		req.Header.Set("group_commit", w.cfg.GroupCommit)
+	if groupCommit == "" {
+		groupCommit = w.cfg.GroupCommit
+	}
+	if groupCommit != "" {
+		req.Header.Set("group_commit", groupCommit)
 	}
 	req.Header.Set("Content-Type", "application/x-ndjson")
 
@@ -283,16 +352,20 @@ func (w *Writer) sendStreamLoad(ctx context.Context, payload []byte) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("doris stream load: reading response: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("doris stream load: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
 	}
 
 	var parsed streamLoadResp
-	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &parsed) == nil && parsed.Status != "" {
-		if !strings.EqualFold(parsed.Status, "Success") && !strings.EqualFold(parsed.Status, "Publish Timeout") {
-			return fmt.Errorf("doris stream load: status=%s message=%s error_url=%s", parsed.Status, parsed.Message, parsed.ErrorURL)
-		}
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return fmt.Errorf("doris stream load: invalid JSON response: %w", err)
+	}
+	if !strings.EqualFold(parsed.Status, "Success") && !strings.EqualFold(parsed.Status, "Publish Timeout") {
+		return fmt.Errorf("doris stream load: status=%q message=%s error_url=%s", parsed.Status, parsed.Message, parsed.ErrorURL)
 	}
 	return nil
 }

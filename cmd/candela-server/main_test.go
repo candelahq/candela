@@ -150,17 +150,19 @@ func TestCORSMiddleware_WildcardOrigin(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	// Wildcard configured: #628
+	// Wildcard configured: must emit "*" without Access-Control-Allow-Credentials.
 	handler := corsMiddleware(innerHandler, []string{"*"})
 
-	// When Origin is provided, it should be reflected (to satisfy credentialed CORS).
 	reqWithOrigin := httptest.NewRequest(http.MethodGet, "/candela.v1.TraceService/ListTraces", nil)
 	reqWithOrigin.Header.Set("Origin", "https://arbitrary-client.com")
 	rec1 := httptest.NewRecorder()
 	handler.ServeHTTP(rec1, reqWithOrigin)
 
-	if got := rec1.Header().Get("Access-Control-Allow-Origin"); got != "https://arbitrary-client.com" {
-		t.Errorf("expected reflected origin %q, got %q", "https://arbitrary-client.com", got)
+	if got := rec1.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Errorf("expected Access-Control-Allow-Origin %q, got %q", "*", got)
+	}
+	if got := rec1.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Errorf("expected empty Access-Control-Allow-Credentials for wildcard, got %q", got)
 	}
 
 	// When no Origin is provided, it returns wildcard "*".
@@ -486,6 +488,7 @@ storage:
   sqlite:
     dsn: ":memory:"
 `
+	t.Setenv("CANDELA_ADMIN_ADDR", "")
 	cfg, err := parseConfig([]byte(yamlData))
 	if err != nil {
 		t.Fatalf("unexpected error parsing dsn alias: %v", err)
@@ -544,6 +547,7 @@ proxy:
 	t.Setenv("CANDELA_MAX_REQUEST_BODY_BYTES", "33554432")
 	t.Setenv("CANDELA_PASSTHROUGH_HEADERS", "X-Corporate-BU, X-Team-ID , ")
 
+	t.Setenv("CANDELA_ADMIN_ADDR", "")
 	cfg, err := parseConfig([]byte(yamlData))
 	if err != nil {
 		t.Fatalf("parseConfig failed: %v", err)
@@ -614,6 +618,7 @@ auth:
     redirect_url: "https://candela.example.com/auth/callback"
     post_logout_url: "https://candela.example.com/login"
 `
+	t.Setenv("CANDELA_ADMIN_ADDR", "")
 	cfg, err := parseConfig([]byte(yamlData))
 	if err != nil {
 		t.Fatalf("parseConfig failed: %v", err)
@@ -801,6 +806,24 @@ func TestParseConfig_ContainerEnvFallbacksAndPasswordFiles(t *testing.T) {
 	flags.apply(loaded)
 	if loaded.Server.Port != 9200 || loaded.Storage.Backend != "postgres" {
 		t.Errorf("loaded --config mismatch: port=%d backend=%q", loaded.Server.Port, loaded.Storage.Backend)
+	}
+
+	// Explicit missing --config path must return an error instead of falling back to defaults.
+	if _, err := loadConfigFromPath(filepath.Join(dir, "does-not-exist.yaml")); err == nil {
+		t.Error("expected loadConfigFromPath to fail for non-existent explicit path")
+	}
+
+	// OIDC issuer without audience must not append a bearer oidc resolver.
+	t.Setenv("CANDELA_OIDC_AUDIENCE", "")
+	t.Setenv("CANDELA_GOOGLE_OIDC_AUDIENCE", "")
+	cfgNoAud, err := parseConfig([]byte("server:\n  port: 8181\n"))
+	if err != nil {
+		t.Fatalf("parseConfig without OIDC audience: %v", err)
+	}
+	for _, r := range cfgNoAud.Auth.Resolvers {
+		if r.Type == "oidc" {
+			t.Errorf("expected no oidc bearer resolver when CANDELA_OIDC_AUDIENCE is empty, got %+v", r)
+		}
 	}
 }
 

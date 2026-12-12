@@ -48,6 +48,15 @@ export function useAuth() {
   return useContext(AuthContext);
 }
 
+function getValidatedFromParam(): string | null {
+  if (typeof window === "undefined") return null;
+  const from = new URLSearchParams(window.location.search).get("from");
+  if (!from || !from.startsWith("/") || from.startsWith("//")) {
+    return null;
+  }
+  return from;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [configured, setConfigured] = useState(false);
@@ -65,17 +74,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         });
         if (controller.signal.aborted) return;
 
-        if (!res.ok) {
-          setConfigured(false);
-          setUser(null);
-          return;
-        }
-
-        const data: AuthMeResponse = await res.json();
+        const data = (await res.json().catch(() => ({}))) as AuthMeResponse;
         if (controller.signal.aborted) return;
 
         const isConfigured = Boolean(data.configured);
         setConfigured(isConfigured);
+
+        if (!res.ok) {
+          setUser(null);
+          return;
+        }
+
         if (data.authenticated && data.user) {
           setUser(data.user);
         } else {
@@ -98,7 +107,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = async () => {
     setAuthError(null);
-    authNavigation.redirect(`${API_BASE_URL}/auth/login`);
+    const from = getValidatedFromParam();
+    const loginUrl = from
+      ? `${API_BASE_URL}/auth/login?return_to=${encodeURIComponent(from)}`
+      : `${API_BASE_URL}/auth/login`;
+    authNavigation.redirect(loginUrl);
   };
 
   const signOut = async () => {
@@ -107,16 +120,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: "POST",
         credentials: "include",
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        post_logout_url?: string;
+        logout_url?: string;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        setAuthError(data.error || data.message || `Failed to sign out (${res.status})`);
+        return;
+      }
       setUser(null);
       setAuthError(null);
-      if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as {
-          logout_url?: string;
-        };
-        authNavigation.redirect(data.logout_url || "/login");
-      } else {
-        authNavigation.redirect("/login");
-      }
+      authNavigation.redirect(data.post_logout_url || data.logout_url || "/login");
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : "Failed to sign out");
     }

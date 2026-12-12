@@ -52,7 +52,29 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 		case "/healthz", "/readyz", "/catalog/healthz":
 			next.ServeHTTP(w, r)
 			return
-		case "/auth/login", "/auth/callback", "/auth/me", "/auth/logout":
+		case "/auth/login", "/auth/callback", "/auth/logout":
+			next.ServeHTTP(w, r)
+			return
+		case "/auth/me":
+			if token := extractBearerToken(r); token != "" && opts.Chain != nil {
+				if user, err := opts.Chain.Resolve(r.Context(), token); err == nil && user != nil {
+					if opts.UserStore != nil && !strings.HasSuffix(strings.ToLower(user.Email), ".gserviceaccount.com") {
+						if rec, uErr := lookupLiveUser(r.Context(), opts.UserStore, user.ID, user.Email); uErr == nil && rec != nil {
+							if rec.Status == storage.StatusInactive {
+								writeError(w, http.StatusForbidden, "user account is inactive")
+								return
+							}
+							if rec.Role != "" {
+								if user.Claims == nil {
+									user.Claims = make(map[string]any)
+								}
+								user.Claims["role"] = rec.Role
+							}
+						}
+					}
+					r = r.WithContext(NewContext(r.Context(), user))
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -106,7 +128,7 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 		}
 
 		// 2. Server-side BFF session cookie authentication.
-		if opts.SessionStore != nil {
+		if opts.BFFEnabled && opts.SessionStore != nil {
 			if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
 				if csrfErr := CheckOriginCSRF(r, opts.AllowedOrigins); csrfErr != nil {
 					slog.Warn("csrf origin check failed", "path", r.URL.Path, "error", csrfErr)
@@ -115,19 +137,55 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 				}
 
 				sess, err := opts.SessionStore.GetSession(r.Context(), HashSessionToken(c.Value))
-				if err != nil || sess == nil {
+				if err != nil {
+					if !errors.Is(err, storage.ErrNotFound) {
+						slog.Error("session lookup failed", "path", r.URL.Path, "error", err)
+						writeError(w, http.StatusServiceUnavailable, "session store unavailable")
+						return
+					}
 					writeError(w, http.StatusUnauthorized, "invalid or expired session")
 					return
+				}
+				if sess == nil {
+					writeError(w, http.StatusUnauthorized, "invalid or expired session")
+					return
+				}
+
+				role := sess.Role
+				if opts.UserStore != nil {
+					rec, uErr := lookupLiveUser(r.Context(), opts.UserStore, sess.UserID, sess.Email)
+					if uErr != nil {
+						if errors.Is(uErr, storage.ErrNotFound) {
+							if !isSelfService {
+								slog.Warn("bff session user not registered — access denied",
+									"user_id", sess.UserID, "email", sess.Email)
+								writeError(w, http.StatusForbidden, "user not registered — contact your admin")
+								return
+							}
+						} else {
+							slog.Error("bff session user lookup failed", "user_id", sess.UserID, "error", uErr)
+							writeError(w, http.StatusInternalServerError, "internal server error")
+							return
+						}
+					} else if rec != nil {
+						if rec.Status == storage.StatusInactive {
+							writeError(w, http.StatusForbidden, "user account is inactive")
+							return
+						}
+						if rec.Role != "" {
+							role = rec.Role
+						}
+					}
 				}
 
 				user := &User{
 					ID:       sess.UserID,
 					Email:    sess.Email,
 					Provider: "bff-session",
-					Claims:   map[string]any{"role": sess.Role},
+					Claims:   map[string]any{"role": role},
 				}
 
-				if !isSelfService && !verifyRegistered(r.Context(), w, user, opts.UserAuth, opts.SAAllowlist) {
+				if opts.UserStore == nil && !isSelfService && !verifyRegistered(r.Context(), w, user, opts.UserAuth, opts.SAAllowlist) {
 					return
 				}
 

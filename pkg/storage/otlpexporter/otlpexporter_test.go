@@ -411,6 +411,66 @@ func TestIntegration_HTTPExport_MultiBatch(t *testing.T) {
 	}
 }
 
+func TestOTLPExporter_PrefixedPHI_GenericEndpointPath_AndHeaderPlusPreserved(t *testing.T) {
+	hdrs := parseOTLPHeadersEnv("authorization=Bearer%20abc+def%2B123,x-custom=val+1")
+	if hdrs["authorization"] != "Bearer abc+def+123" {
+		t.Errorf("authorization header = %q, want %q", hdrs["authorization"], "Bearer abc+def+123")
+	}
+	if hdrs["x-custom"] != "val+1" {
+		t.Errorf("x-custom header = %q, want val+1", hdrs["x-custom"])
+	}
+
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL+"/otel")
+	w, err := New(context.Background(), Config{Insecure: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	err = w.IngestSpans(context.Background(), []storage.Span{{
+		SpanID:    "0000000000000001",
+		TraceID:   "00000000000000000000000000000001",
+		Name:      "chat",
+		StartTime: time.Now(),
+		EndTime:   time.Now().Add(time.Millisecond),
+		Attributes: map[string]string{
+			"gen_ai.prompt.0.content":     "secret prompt",
+			"gen_ai.completion.0.content": "secret completion",
+			"input.text":                  "secret input",
+			"output.text":                 "secret output",
+			"safe.tag":                    "ok",
+		},
+	}})
+	if err != nil {
+		t.Fatalf("IngestSpans: %v", err)
+	}
+	if gotPath != "/otel/v1/traces" {
+		t.Errorf("request path = %q, want /otel/v1/traces", gotPath)
+	}
+
+	rs := spansToResourceSpans([]storage.Span{{
+		Attributes: map[string]string{
+			"gen_ai.prompt.0.content":     "secret prompt",
+			"gen_ai.completion.0.content": "secret completion",
+			"input.text":                  "secret input",
+			"output.text":                 "secret output",
+			"safe.tag":                    "ok",
+		},
+	}}, false)
+	attrs := rs[0].ScopeSpans[0].Spans[0].Attributes
+	if len(attrs) != 1 || attrs[0].Key != "safe.tag" {
+		t.Fatalf("expected only safe.tag attribute when includeContent=false, got %+v", attrs)
+	}
+}
+
 // --- Mock clients ---
 
 // noopClient implements otlptrace.Client with no-ops.

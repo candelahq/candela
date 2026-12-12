@@ -56,7 +56,7 @@ func (s *Store) GetSession(ctx context.Context, idHash string) (*storage.Session
 	}
 	sess.ExpiresAt = sess.ExpiresAt.UTC()
 	sess.CreatedAt = sess.CreatedAt.UTC()
-	if time.Now().UTC().After(sess.ExpiresAt) {
+	if !time.Now().UTC().Before(sess.ExpiresAt) {
 		_ = s.DeleteSession(ctx, idHash)
 		return nil, storage.ErrNotFound
 	}

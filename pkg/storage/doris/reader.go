@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/candelahq/candela/pkg/storage"
 )
@@ -40,7 +41,14 @@ func NewReader(cfg ReaderConfig) (*Reader, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("mysql", cfg.DSN)
+	mysqlCfg, err := mysql.ParseDSN(cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("doris reader: invalid dsn: %w", err)
+	}
+	mysqlCfg.ParseTime = true
+	mysqlCfg.Loc = time.UTC
+
+	db, err := sql.Open("mysql", mysqlCfg.FormatDSN())
 	if err != nil {
 		return nil, fmt.Errorf("doris reader: opening mysql connection: %w", err)
 	}
@@ -210,57 +218,35 @@ func (r *Reader) GetTrace(ctx context.Context, traceID string) (*storage.Trace, 
 	return buildTrace(traceID, spans), nil
 }
 
-func buildDorisTraceBaseFilters(q storage.TraceQuery) (string, []any) {
+func buildDorisTraceBaseFilters(q storage.TraceQuery, alias string) (string, []any) {
 	clauses := []string{
-		"start_time >= ? AND start_time <= ?",
+		alias + "start_time >= ? AND " + alias + "start_time <= ?",
 	}
 	args := []any{q.StartTime.UTC(), q.EndTime.UTC()}
 
 	if q.ProjectID != "" {
-		clauses = append(clauses, "project_id = ?")
+		clauses = append(clauses, alias+"project_id = ?")
 		args = append(args, q.ProjectID)
 	}
 	if q.UserID != "" {
-		clauses = append(clauses, "user_id = ?")
+		clauses = append(clauses, alias+"user_id = ?")
 		args = append(args, q.UserID)
 	}
 	if q.TenantID != "" {
-		clauses = append(clauses, "tenant_id = ?")
+		clauses = append(clauses, alias+"tenant_id = ?")
 		args = append(args, q.TenantID)
 	}
 	if q.Environment != "" {
-		clauses = append(clauses, "environment = ?")
+		clauses = append(clauses, alias+"environment = ?")
 		args = append(args, q.Environment)
 	}
 	return strings.Join(clauses, " AND "), args
 }
 
-func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage.TraceResult, error) {
-	if q.PageSize <= 0 {
-		q.PageSize = 50
-	}
-	cursor, err := storage.DecodePageCursor(q.PageToken)
-	if err != nil {
-		return nil, fmt.Errorf("invalid page token: %w", err)
-	}
+func buildDorisTraceWhere(q storage.TraceQuery, tableRef, alias string) (string, []any) {
+	baseWhere, baseArgs := buildDorisTraceBaseFilters(q, alias)
+	innerBaseWhere, innerBaseArgs := buildDorisTraceBaseFilters(q, "")
 
-	orderCols := map[string]string{
-		"start_time":   "MIN(start_time)",
-		"total_tokens": "SUM(total_tokens)",
-		"total_cost":   "SUM(cost_usd)",
-		"duration":     "TIMESTAMPDIFF(MICROSECOND, MIN(start_time), MAX(end_time))",
-		"span_count":   "COUNT(*)",
-	}
-	orderExpr, ok := orderCols[q.OrderBy]
-	if !ok {
-		orderExpr = "MIN(start_time)"
-	}
-	dir := "DESC"
-	if ok && !q.Descending {
-		dir = "ASC"
-	}
-
-	baseWhere, baseArgs := buildDorisTraceBaseFilters(q)
 	var spanFilters []string
 	var spanArgs []any
 	if q.Model != "" {
@@ -287,24 +273,89 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 	where := baseWhere
 	whereArgs := append([]any{}, baseArgs...)
 	if len(spanFilters) > 0 {
-		where += " AND trace_id IN (SELECT trace_id FROM " + r.tableRef + " WHERE " + baseWhere + " AND " + strings.Join(spanFilters, " AND ") + ")"
-		whereArgs = append(whereArgs, baseArgs...)
+		where += " AND " + alias + "trace_id IN (SELECT trace_id FROM " + tableRef + " WHERE " + innerBaseWhere + " AND " + strings.Join(spanFilters, " AND ") + ")"
+		whereArgs = append(whereArgs, innerBaseArgs...)
 		whereArgs = append(whereArgs, spanArgs...)
 	}
+	return where, whereArgs
+}
+
+func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storage.TraceResult, error) {
+	if q.PageSize <= 0 {
+		q.PageSize = 50
+	}
+	cursor, err := storage.DecodePageCursor(q.PageToken)
+	if err != nil {
+		return nil, fmt.Errorf("invalid page token: %w", err)
+	}
+
+	orderCols := map[string]string{
+		"start_time":   "MIN(s.start_time)",
+		"total_tokens": "COALESCE(SUM(s.total_tokens), 0)",
+		"total_cost":   "COALESCE(SUM(s.cost_usd), 0)",
+		"duration":     "CAST(TIMESTAMPDIFF(MICROSECOND, MIN(s.start_time), MAX(s.end_time)) AS DOUBLE) / 1000000.0",
+		"span_count":   "COUNT(*)",
+	}
+	sortKey := q.OrderBy
+	orderExpr, ok := orderCols[sortKey]
+	if !ok {
+		sortKey = "start_time"
+		orderExpr = orderCols["start_time"]
+	}
+	dir := "DESC"
+	if ok && !q.Descending {
+		dir = "ASC"
+	}
+
+	cteWhere, cteArgs := buildDorisTraceWhere(q, r.tableRef, "")
+	outerWhere, outerArgs := buildDorisTraceWhere(q, r.tableRef, "s.")
 
 	var havingClauses []string
 	var havingArgs []any
 	if q.Status != 0 {
-		havingClauses = append(havingClauses, "CASE WHEN MAX(CASE WHEN status IN ('ERROR', '2') THEN 1 ELSE 0 END) > 0 THEN 2 ELSE 1 END = ?")
+		havingClauses = append(havingClauses, "CASE WHEN MAX(CASE WHEN s.status IN ('ERROR', '2') THEN 1 ELSE 0 END) > 0 THEN 2 ELSE 1 END = ?")
 		havingArgs = append(havingArgs, int(q.Status))
 	}
+
+	// Count matching traces before applying cursor.
+	countSQL := fmt.Sprintf(`SELECT COUNT(*) FROM (SELECT 1 FROM %s s WHERE %s GROUP BY s.trace_id`, r.tableRef, outerWhere)
+	countArgs := append([]any{}, outerArgs...)
+	if len(havingClauses) > 0 {
+		countSQL += " HAVING " + strings.Join(havingClauses, " AND ")
+		countArgs = append(countArgs, havingArgs...)
+	}
+	countSQL += `) AS matching_traces`
+	var totalCount int
+	if err := r.db.QueryRowContext(ctx, countSQL, countArgs...).Scan(&totalCount); err != nil {
+		return nil, fmt.Errorf("doris: counting traces: %w", err)
+	}
+
 	if cursor.ID != "" {
 		op := "<"
 		if dir == "ASC" {
 			op = ">"
 		}
-		havingClauses = append(havingClauses, fmt.Sprintf("(MIN(start_time) %s ? OR (MIN(start_time) = ? AND trace_id %s ?))", op, op))
-		havingArgs = append(havingArgs, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
+		switch sortKey {
+		case "total_cost", "duration":
+			if cursor.SortFloat != nil {
+				havingClauses = append(havingClauses, fmt.Sprintf("(%s %s ? OR (%s = ? AND s.trace_id %s ?))", orderExpr, op, orderExpr, op))
+				havingArgs = append(havingArgs, *cursor.SortFloat, *cursor.SortFloat, cursor.ID)
+			} else {
+				havingClauses = append(havingClauses, fmt.Sprintf("(MIN(s.start_time) %s ? OR (MIN(s.start_time) = ? AND s.trace_id %s ?))", op, op))
+				havingArgs = append(havingArgs, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
+			}
+		case "total_tokens", "span_count":
+			if cursor.SortInt != nil {
+				havingClauses = append(havingClauses, fmt.Sprintf("(%s %s ? OR (%s = ? AND s.trace_id %s ?))", orderExpr, op, orderExpr, op))
+				havingArgs = append(havingArgs, *cursor.SortInt, *cursor.SortInt, cursor.ID)
+			} else {
+				havingClauses = append(havingClauses, fmt.Sprintf("(MIN(s.start_time) %s ? OR (MIN(s.start_time) = ? AND s.trace_id %s ?))", op, op))
+				havingArgs = append(havingArgs, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
+			}
+		default:
+			havingClauses = append(havingClauses, fmt.Sprintf("(MIN(s.start_time) %s ? OR (MIN(s.start_time) = ? AND s.trace_id %s ?))", op, op))
+			havingArgs = append(havingArgs, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
+		}
 	}
 
 	having := ""
@@ -342,11 +393,11 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 		%s
 		ORDER BY %s %s, s.trace_id %s
 		LIMIT ?
-	`, r.tableRef, where, r.tableRef, where, having, orderExpr, dir, dir)
+	`, r.tableRef, cteWhere, r.tableRef, outerWhere, having, orderExpr, dir, dir)
 
-	args := make([]any, 0, len(whereArgs)*2+len(havingArgs)+1)
-	args = append(args, whereArgs...)
-	args = append(args, whereArgs...)
+	args := make([]any, 0, len(cteArgs)+len(outerArgs)+len(havingArgs)+1)
+	args = append(args, cteArgs...)
+	args = append(args, outerArgs...)
 	args = append(args, havingArgs...)
 	args = append(args, q.PageSize+1)
 
@@ -385,13 +436,28 @@ func (r *Reader) QueryTraces(ctx context.Context, q storage.TraceQuery) (*storag
 	if len(traces) > q.PageSize {
 		traces = traces[:q.PageSize]
 		last := traces[len(traces)-1]
-		nextPageToken = storage.EncodePageCursor(storage.PageCursor{
+		nextCursor := storage.PageCursor{
 			Timestamp: last.StartTime,
 			ID:        last.TraceID,
-		})
+		}
+		switch sortKey {
+		case "total_cost":
+			v := last.TotalCostUSD
+			nextCursor.SortFloat = &v
+		case "duration":
+			v := last.Duration.Seconds()
+			nextCursor.SortFloat = &v
+		case "total_tokens":
+			v := last.TotalTokens
+			nextCursor.SortInt = &v
+		case "span_count":
+			v := int64(last.SpanCount)
+			nextCursor.SortInt = &v
+		}
+		nextPageToken = storage.EncodePageCursor(nextCursor)
 	}
 
-	return &storage.TraceResult{Traces: traces, NextPageToken: nextPageToken, TotalCount: len(traces)}, nil
+	return &storage.TraceResult{Traces: traces, NextPageToken: nextPageToken, TotalCount: totalCount}, nil
 }
 
 func (r *Reader) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage.SpanResult, error) {
@@ -411,8 +477,8 @@ func (r *Reader) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage
 		args = append(args, q.ProjectID)
 	}
 	if q.Kind != 0 {
-		clauses = append(clauses, "kind = ?")
-		args = append(args, int(q.Kind))
+		clauses = append(clauses, "CAST(kind AS CHAR) IN (?, ?)")
+		args = append(args, formatKindString(q.Kind), strconv.Itoa(int(q.Kind)))
 	}
 	if q.Model != "" {
 		clauses = append(clauses, "model = ?")
@@ -438,6 +504,13 @@ func (r *Reader) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage
 		clauses = append(clauses, "trace_group = ?")
 		args = append(args, q.TraceGroup)
 	}
+
+	var totalCount int
+	countSQL := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, r.tableRef, strings.Join(clauses, " AND "))
+	if err := r.db.QueryRowContext(ctx, countSQL, args...).Scan(&totalCount); err != nil {
+		return nil, fmt.Errorf("doris: counting spans: %w", err)
+	}
+
 	if cursor.ID != "" {
 		clauses = append(clauses, "(start_time < ? OR (start_time = ? AND span_id < ?))")
 		args = append(args, cursor.Timestamp.UTC(), cursor.Timestamp.UTC(), cursor.ID)
@@ -472,7 +545,7 @@ func (r *Reader) SearchSpans(ctx context.Context, q storage.SpanQuery) (*storage
 			ID:        last.SpanID,
 		})
 	}
-	return &storage.SpanResult{Spans: spans, NextPageToken: nextPageToken, TotalCount: len(spans)}, nil
+	return &storage.SpanResult{Spans: spans, NextPageToken: nextPageToken, TotalCount: totalCount}, nil
 }
 
 func buildDorisUsageFilters(q storage.UsageQuery) (string, []any) {

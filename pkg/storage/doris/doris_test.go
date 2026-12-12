@@ -134,8 +134,12 @@ func TestWriter_StreamLoadRedirectWithAuthPattern(t *testing.T) {
 	defer feSrv.Close()
 
 	beURL, _ := url.Parse(beSrv.URL)
+	feURL, _ := url.Parse(feSrv.URL)
+	// Use distinct hostname (localhost vs 127.0.0.1) so AllowedBEHostPattern is
+	// exercised across distinct hosts.
+	feHostURL := "http://localhost:" + feURL.Port()
 	w, err := NewWriter(WriterConfig{
-		FEURL:                feSrv.URL,
+		FEURL:                feHostURL,
 		Database:             "internal.candela",
 		Table:                "llm_spans",
 		Username:             "writer_user",
@@ -406,4 +410,128 @@ func TestEncodeNDJSONLine_EmptyMapsNonNullAndKindTaskID(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestEncodeNDJSONLine_StripsPrefixedPHIAndErrorStatusMessage(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	sp := storage.Span{
+		SpanID:        "s-err",
+		TraceID:       "t-err",
+		Name:          "llm.call",
+		Status:        storage.SpanStatusError,
+		StatusMessage: "upstream rejected prompt containing SSN 123-45-6789",
+		StartTime:     now,
+		EndTime:       now.Add(5 * time.Millisecond),
+		Labels: map[string]string{
+			"gen_ai.prompt.0.content": "SECRET_PROMPT",
+			"input.text":              "SECRET_INPUT",
+			"env":                     "prod",
+		},
+		Attributes: map[string]string{
+			"gen_ai.completion.0.text": "SECRET_COMPLETION",
+			"output.text":              "SECRET_OUTPUT",
+			"input_tokens":             "42",
+		},
+	}
+	line, err := encodeNDJSONLine(sp)
+	if err != nil {
+		t.Fatalf("encodeNDJSONLine: %v", err)
+	}
+	raw := string(line)
+	for _, forbidden := range []string{"SSN 123-45-6789", "SECRET_PROMPT", "SECRET_INPUT", "SECRET_COMPLETION", "SECRET_OUTPUT"} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("NDJSON must not contain %q, got %s", forbidden, raw)
+		}
+	}
+	if !strings.Contains(raw, `"env":"prod"`) || !strings.Contains(raw, `"input_tokens":"42"`) {
+		t.Errorf("non-PHI keys should be preserved, got %s", raw)
+	}
+}
+
+func TestWriter_RequeuesOnFailureAndRespectsContextCancel(t *testing.T) {
+	var failReq atomic.Bool
+	failReq.Store(true)
+	var received atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failReq.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("busy"))
+			return
+		}
+		received.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK"}`))
+	}))
+	defer srv.Close()
+
+	w, err := NewWriter(WriterConfig{
+		FEURL:         srv.URL,
+		FlushInterval: time.Hour,
+		FlushRows:     10,
+		FlushBytes:    1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if err := w.IngestSpans(context.Background(), []storage.Span{
+		{SpanID: "s1", TraceID: "t1", Name: "chat", StartTime: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("IngestSpans: %v", err)
+	}
+
+	// First flush fails -> payload must be re-enqueued.
+	if err := w.Flush(context.Background()); err == nil {
+		t.Fatal("expected Flush to fail on 503")
+	}
+
+	// Second flush succeeds -> re-queued payload is delivered.
+	failReq.Store(false)
+	if err := w.Flush(context.Background()); err != nil {
+		t.Fatalf("second Flush failed: %v", err)
+	}
+	if received.Load() != 1 {
+		t.Fatalf("received = %d, want 1", received.Load())
+	}
+
+	// Cancelled context returns promptly instead of blocking forever on flushSem.
+	w.flushSem <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := w.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded when flushSem held, got %v", err)
+	}
+	<-w.flushSem
+}
+
+func TestWriter_RejectsInvalidJSONAndHTTPSDowngrade(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not-json"))
+	}))
+	defer srv.Close()
+
+	w, err := NewWriter(WriterConfig{
+		FEURL:         srv.URL,
+		FlushInterval: time.Hour,
+		FlushRows:     10,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	_ = w.IngestSpans(context.Background(), []storage.Span{{SpanID: "s1", TraceID: "t1", StartTime: time.Now().UTC()}})
+	if err := w.Flush(context.Background()); err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+		t.Fatalf("expected invalid JSON error, got %v", err)
+	}
+
+	// Verify HTTPS -> HTTP downgrade rejection in CheckRedirect.
+	httpsReq, _ := http.NewRequest(http.MethodPut, "https://doris-fe.local:8030/api/candela/llm_spans/_stream_load", nil)
+	httpTarget, _ := http.NewRequest(http.MethodPut, "http://doris-fe.local:8030/api/candela/llm_spans/_stream_load", nil)
+	if err := w.httpClient.CheckRedirect(httpTarget, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected CheckRedirect to reject https -> http downgrade")
+	}
 }

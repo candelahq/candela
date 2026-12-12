@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useReducer } from "react";
 import { API_BASE_URL } from "@/lib/constants";
-import { firebaseAuth } from "@/lib/firebase";
 import { type TimeRange, timeRangeToMs } from "@/lib/timeUtils";
 
 export interface TenantUsageRow {
@@ -77,11 +76,6 @@ export function useTenantLeaderboard() {
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
         };
-        const user = firebaseAuth?.currentUser;
-        if (user) {
-          const token = await user.getIdToken();
-          headers["Authorization"] = `Bearer ${token}`;
-        }
 
         const now = Date.now();
         const start = new Date(now - timeRangeToMs(state.timeRange)).toISOString();
@@ -89,7 +83,7 @@ export function useTenantLeaderboard() {
 
         const res = await fetch(
           `${API_BASE_URL}/_local/api/leaderboard?limit=50&startTime=${encodeURIComponent(start)}&endTime=${encodeURIComponent(end)}`,
-          { headers, signal },
+          { headers, credentials: "include", signal },
         );
 
         if (!res.ok) {

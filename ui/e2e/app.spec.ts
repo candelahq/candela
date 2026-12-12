@@ -1,24 +1,5 @@
 import { test, expect } from "@playwright/test";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8181";
-
-/**
- * Mock a ConnectRPC unary call by intercepting the POST to the service method URL.
- * ConnectRPC uses POST with JSON body to `baseUrl/package.ServiceName/MethodName`.
- */
-async function mockConnectRPC(
-  page: import("@playwright/test").Page,
-  servicePath: string,
-  responseBody: Record<string, unknown>,
-) {
-  await page.route(`${API_BASE}${servicePath}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(responseBody),
-    });
-  });
-}
+import { API_BASE, mockConnectRPC } from "./helpers/auth";
 
 // ──────────────────────────────────────────
 // Navigation & Layout

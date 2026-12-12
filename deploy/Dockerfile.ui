@@ -1,17 +1,11 @@
 # ──────────────────────────────────────────────────
-# Candela UI — Next.js dashboard (deployment-specific)
-# Each deployer builds this with their own Firebase config.
+# Candela UI — Next.js dashboard (server-side BFF OIDC auth)
 #
 # Prerequisites: Generate proto stubs before building:
 #   nix develop -c buf generate
 #
 # Build:
-#   docker build -f deploy/Dockerfile.ui \
-#     --build-arg NEXT_PUBLIC_FIREBASE_API_KEY=... \
-#     --build-arg NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=... \
-#     --build-arg NEXT_PUBLIC_FIREBASE_PROJECT_ID=... \
-#     --build-arg NEXT_PUBLIC_FIREBASE_APP_ID=... \
-#     -t candela-ui .
+#   docker build -f deploy/Dockerfile.ui -t candela-ui .
 #
 # Run:
 #   docker run -p 3000:3000 \
@@ -40,17 +34,6 @@ COPY ui/ ./
 # NEXT_PUBLIC_API_URL="" makes the client use relative URLs (same origin).
 ENV NEXT_PUBLIC_API_URL=""
 ENV BACKEND_URL="http://localhost:8181"
-
-# Firebase client config — baked at build time (these are public, non-secret values).
-# Each deployer provides their own values via --build-arg.
-ARG NEXT_PUBLIC_FIREBASE_API_KEY
-ARG NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
-ARG NEXT_PUBLIC_FIREBASE_PROJECT_ID
-ARG NEXT_PUBLIC_FIREBASE_APP_ID
-ENV NEXT_PUBLIC_FIREBASE_API_KEY=${NEXT_PUBLIC_FIREBASE_API_KEY}
-ENV NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=${NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN}
-ENV NEXT_PUBLIC_FIREBASE_PROJECT_ID=${NEXT_PUBLIC_FIREBASE_PROJECT_ID}
-ENV NEXT_PUBLIC_FIREBASE_APP_ID=${NEXT_PUBLIC_FIREBASE_APP_ID}
 
 RUN pnpm run build
 
@@ -81,5 +64,5 @@ RUN groupadd -r candela && useradd -r -g candela -s /sbin/nologin candela \
 USER candela
 
 WORKDIR /app/ui
-# BACKEND_URL can be overridden at runtime to point at the candela-server container.
-CMD ["sh", "-c", "HOSTNAME=0.0.0.0 PORT=3000 exec node server.js"]
+# BACKEND_URL and PORT can be overridden at runtime.
+CMD ["sh", "-c", "HOSTNAME=0.0.0.0 PORT=${PORT:-3000} exec node server.js"]

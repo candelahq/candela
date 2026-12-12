@@ -120,6 +120,12 @@ func TestNewProxyMetrics(t *testing.T) {
 	if m.TokensProcessed == nil {
 		t.Error("TokensProcessed is nil")
 	}
+	if m.PromptTokens == nil {
+		t.Error("PromptTokens is nil")
+	}
+	if m.CacheReadTokens == nil {
+		t.Error("CacheReadTokens is nil")
+	}
 	if m.CostUSD == nil {
 		t.Error("CostUSD is nil")
 	}

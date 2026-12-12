@@ -381,6 +381,16 @@ func TestFromRequest_RateLimitAndDowngrade(t *testing.T) {
 	if records[1].Level != slog.LevelDebug {
 		t.Errorf("expected LevelDebug for second occurrence from same source, got %v", records[1].Level)
 	}
+
+	// Verify raw invalid header values are scrubbed from logs (Zero-PHI).
+	for _, rec := range records {
+		rec.Attrs(func(a slog.Attr) bool {
+			if a.Key == "value" || a.Value.String() == "../traversal" || a.Value.String() == "bad<token>" {
+				t.Errorf("raw invalid header value leaked into log attr %q=%q", a.Key, a.Value.String())
+			}
+			return true
+		})
+	}
 }
 
 func TestFromRequest_DistinctSourcesWarnSeparately(t *testing.T) {

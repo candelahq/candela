@@ -146,7 +146,7 @@ export interface UseTracesOptions {
  * Encapsulates the ListTraces RPC, debounced search, and filter state.
  *
  * Scope-aware: In "personal" mode the backend already scopes by the
- * authenticated user's Firebase token.  We pass `include_budget=true`
+ * authenticated user's BFF session.  We pass `include_budget=true`
  * as a hint header so the backend knows this is a personal-scope request.
  * Re-fetches automatically when the scope mode changes.
  */

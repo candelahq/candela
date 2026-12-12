@@ -19,27 +19,13 @@ export interface UserScopeContextValue {
   isPersonalScope: boolean;
 }
 
-const STORAGE_KEY = "candela-scope-mode";
-
-function getInitialMode(): ScopeMode {
-  if (typeof window === "undefined") return "personal";
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored === "global" || stored === "personal") return stored;
-  return "personal"; // Default: desktop users see their own data
-}
-
-// ──────────────────────────────────────────
-// Context
-// ──────────────────────────────────────────
-
 const UserScopeContext = createContext<UserScopeContextValue | undefined>(undefined);
 
 export function UserScopeProvider({ children }: { children: React.ReactNode }) {
-  const [mode, setModeRaw] = useState<ScopeMode>(getInitialMode);
+  const [mode, setModeRaw] = useState<ScopeMode>("personal");
 
   const setMode = useCallback((m: ScopeMode) => {
     setModeRaw(m);
-    try { localStorage.setItem(STORAGE_KEY, m); } catch { /* SSR / privacy */ }
   }, []);
 
   const value = useMemo<UserScopeContextValue>(

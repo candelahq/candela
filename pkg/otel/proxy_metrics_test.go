@@ -2,11 +2,17 @@ package otel_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
+	"go.opentelemetry.io/otel/attribute"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
 	candelaotel "github.com/candelahq/candela/pkg/otel"
@@ -62,6 +68,8 @@ func TestProxyMetrics_AllInstrumentsInitialized(t *testing.T) {
 		{"RequestTotal", m.RequestTotal != nil},
 		{"ActiveRequests", m.ActiveRequests != nil},
 		{"TokensProcessed", m.TokensProcessed != nil},
+		{"PromptTokens", m.PromptTokens != nil},
+		{"CacheReadTokens", m.CacheReadTokens != nil},
 		{"CostUSD", m.CostUSD != nil},
 		{"DroppedSpans", m.DroppedSpans != nil},
 		{"DroppedAsync", m.DroppedAsync != nil},
@@ -346,6 +354,8 @@ func TestProxyMetrics_MetricNames(t *testing.T) {
 	m.RequestTotal.Add(ctx, 1)
 	m.ActiveRequests.Add(ctx, 1)
 	m.TokensProcessed.Add(ctx, 1)
+	m.PromptTokens.Add(ctx, 1)
+	m.CacheReadTokens.Add(ctx, 1)
 	m.CostUSD.Add(ctx, 1)
 	m.DroppedSpans.Add(ctx, 1)
 	m.DroppedAsync.Add(ctx, 1)
@@ -366,12 +376,45 @@ func TestProxyMetrics_MetricNames(t *testing.T) {
 		}
 	}
 
-	// We expect at least 7 distinct metric families (one per instrument).
-	if found < 7 {
+	// We expect at least 9 distinct metric families (one per instrument).
+	if found < 9 {
 		names := make([]string, 0, len(families))
 		for _, f := range families {
 			names = append(names, f.GetName())
 		}
-		t.Errorf("expected ≥ 7 candela_proxy_* metrics, got %d; names: %v", found, names)
+		t.Errorf("expected ≥ 9 candela_proxy_* metrics, got %d; names: %v", found, names)
+	}
+}
+
+func TestProxyMetrics_PromptAndCacheReadTokens_PromHTTPScrape(t *testing.T) {
+	mp, reg := newIsolatedRegistry(t)
+	m, err := candelaotel.NewProxyMetrics(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	attrs := metric.WithAttributes(
+		attribute.String("provider", "anthropic"),
+		attribute.String("model", "claude-sonnet-4"),
+	)
+	m.PromptTokens.Add(ctx, 1200, attrs)
+	m.CacheReadTokens.Add(ctx, 900, attrs)
+
+	rec := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	t.Logf("scraped /metrics:\n%s", body)
+
+	for _, want := range []string{
+		`candela_proxy_prompt_tokens_total{model="claude-sonnet-4",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="anthropic"} 1200`,
+		`candela_proxy_cache_read_tokens_total{model="claude-sonnet-4",otel_scope_name="candela.proxy",otel_scope_schema_url="",otel_scope_version="",provider="anthropic"} 900`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected /metrics to contain %q\ngot:\n%s", want, body)
+		}
 	}
 }

@@ -296,3 +296,60 @@ auth:
 		t.Errorf("TaskBudgetAllowedServiceAccounts env = %v", envCfg.Auth.TaskBudgetAllowedServiceAccounts)
 	}
 }
+
+func TestConfigureMistralAndMaaS_StrictResidency(t *testing.T) {
+	tokSrc := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "adc-token"})
+
+	t.Run("strict_residency clamps global MaaS and Mistral overrides", func(t *testing.T) {
+		providers := proxy.DefaultProviders()
+		vcfg := VertexAIConfig{
+			ProjectID:       "example-proj",
+			Region:          "us",
+			StrictResidency: true,
+			ProviderOverrides: map[string]ProviderOverride{
+				"mistral": {
+					Region:   "global",
+					Endpoint: "https://aiplatform.googleapis.com",
+				},
+				"xai": {
+					Region:   "global",
+					Endpoint: "https://aiplatform.googleapis.com",
+				},
+			},
+		}
+
+		configureMistralProvider(providers, vcfg, tokSrc)
+		configureMaaSProviders(providers, vcfg, tokSrc)
+
+		for _, name := range []string{"mistral", "deepseek-v3", "zai", "xai"} {
+			p := findProvider(t, providers, name)
+			if p.UpstreamURL != "https://aiplatform.us.rep.googleapis.com" {
+				t.Errorf("%s UpstreamURL = %q, want us REP endpoint", name, p.UpstreamURL)
+			}
+			gotPath := p.PathRewriter.RewritePath("example-model", false)
+			if !strings.Contains(gotPath, "/locations/us/") {
+				t.Errorf("%s RewritePath = %q, want /locations/us/", name, gotPath)
+			}
+			if strings.Contains(gotPath, "/locations/global/") {
+				t.Errorf("%s RewritePath must not target global: %q", name, gotPath)
+			}
+		}
+	})
+
+	t.Run("non_strict allows global MaaS defaults", func(t *testing.T) {
+		providers := proxy.DefaultProviders()
+		vcfg := VertexAIConfig{
+			ProjectID:       "example-proj",
+			Region:          "us",
+			StrictResidency: false,
+		}
+		configureMaaSProviders(providers, vcfg, tokSrc)
+
+		for _, name := range []string{"deepseek-v3", "zai", "xai"} {
+			p := findProvider(t, providers, name)
+			if p.UpstreamURL != "https://aiplatform.googleapis.com" {
+				t.Errorf("%s UpstreamURL = %q, want global endpoint when strict_residency=false", name, p.UpstreamURL)
+			}
+		}
+	})
+}

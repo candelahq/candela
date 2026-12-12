@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/candelahq/candela/pkg/storage"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,20 +24,14 @@ import (
 const sqliteTimeFormat = "2006-01-02T15:04:05.000000000Z"
 
 // SpendRecord represents a single failed spend deduction waiting for retry.
-type SpendRecord struct {
-	ID           string
-	UserID       string
-	TaskID       string // optional: from X-Candela-Job-Id header
-	CostUSD      float64
-	Tokens       int64
-	AttemptCount int
-	CreatedAt    time.Time
-}
+type SpendRecord = storage.SpendRecord
 
 // Outbox is a SQLite-backed durable queue for spend records.
 type Outbox struct {
 	db *sql.DB
 }
+
+var _ storage.SpendOutbox = (*Outbox)(nil)
 
 // New opens (or creates) a SQLite database at path and initialises the
 // spend_outbox table. The database is configured with WAL mode,

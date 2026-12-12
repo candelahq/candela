@@ -10,6 +10,8 @@ type ProxyMetrics struct {
 	RequestTotal    metric.Int64Counter
 	ActiveRequests  metric.Int64UpDownCounter
 	TokensProcessed metric.Int64Counter
+	PromptTokens    metric.Int64Counter
+	CacheReadTokens metric.Int64Counter
 	CostUSD         metric.Float64Counter
 	DroppedSpans    metric.Int64Counter
 	DroppedAsync    metric.Int64Counter
@@ -50,6 +52,20 @@ func NewProxyMetrics(mp metric.MeterProvider) (*ProxyMetrics, error) {
 		return nil, err
 	}
 
+	promptTokens, err := m.Int64Counter("candela.proxy.prompt.tokens",
+		metric.WithDescription("Total prompt tokens processed (fresh input plus cache read and cache creation)"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	cacheReadTokens, err := m.Int64Counter("candela.proxy.cache_read.tokens",
+		metric.WithDescription("Total prompt cache-read tokens served from provider cache"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	cost, err := m.Float64Counter("candela.proxy.cost.usd",
 		metric.WithDescription("Total cost in USD"),
 		metric.WithUnit("USD"),
@@ -77,6 +93,8 @@ func NewProxyMetrics(mp metric.MeterProvider) (*ProxyMetrics, error) {
 		RequestTotal:    total,
 		ActiveRequests:  active,
 		TokensProcessed: tokens,
+		PromptTokens:    promptTokens,
+		CacheReadTokens: cacheReadTokens,
 		CostUSD:         cost,
 		DroppedSpans:    droppedSpans,
 		DroppedAsync:    droppedAsync,

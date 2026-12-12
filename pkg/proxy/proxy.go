@@ -33,6 +33,9 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/singleflight"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
 	"github.com/candelahq/candela/pkg/attribution"
 	"github.com/candelahq/candela/pkg/auth"
 	"github.com/candelahq/candela/pkg/billing"
@@ -40,6 +43,7 @@ import (
 	"github.com/candelahq/candela/pkg/cloudauth"
 	"github.com/candelahq/candela/pkg/costcalc"
 	"github.com/candelahq/candela/pkg/notify"
+	candelaotel "github.com/candelahq/candela/pkg/otel"
 	"github.com/candelahq/candela/pkg/proxy/spendoutbox"
 	"github.com/candelahq/candela/pkg/storage"
 )
@@ -296,7 +300,7 @@ type Proxy struct {
 	compatMu         sync.RWMutex  // guards compatModels reads during refresh
 
 	// CRIT-3: Durable outbox for failed DeductSpend calls.
-	spendOutbox *spendoutbox.Outbox
+	spendOutbox storage.SpendOutbox
 
 	// #277/#278: Per-request cost cap and per-model daily spend limits.
 	config       Config        // retained for limit config access
@@ -340,8 +344,15 @@ type Proxy struct {
 	// Gemini thought_signature cache for gemini-oai thinking+tools
 	thoughtSigs *ThoughtSignatureStore
 
-	// #590: Max span content length in characters (0 = unlimited).
-	maxContentLen int
+	// #590: Max span content length in characters (0 = unlimited when IncludeContent is true).
+	maxContentLen  int
+	includeContent bool
+
+	// StrictSABudget returns 503 instead of failing open when SA budget auto-provision fails.
+	strictSABudget bool
+
+	// OTel metrics instruments (optional).
+	metrics *candelaotel.ProxyMetrics
 
 	// Maximum incoming request body size in bytes (default: DefaultMaxRequestBodyBytes).
 	maxRequestBodyBytes int64
@@ -391,8 +402,18 @@ type Config struct {
 	MaxIdleConnsPerHost int `yaml:"max_idle_conns_per_host"` // default: 50
 	MaxConnsPerHost     int `yaml:"max_conns_per_host"`      // default: 100
 
-	// #590: Max span content length in characters (default: 1000, -1 = unlimited).
+	// IncludeContent enables capturing prompt, completion, and reasoning content on spans.
+	// Default: false (Zero-PHI).
+	IncludeContent bool `yaml:"include_content"`
+
+	// #590: Max span content length in characters when IncludeContent is true (default: 1000, -1 = unlimited).
 	MaxContentLen int `yaml:"max_content_len"`
+
+	// StrictSABudget fails closed with 503 if service-account budget auto-provisioning fails.
+	StrictSABudget bool `yaml:"strict_sa_budget"`
+
+	// Metrics holds optional OTel metric instruments for the proxy.
+	Metrics *candelaotel.ProxyMetrics `yaml:"-"`
 
 	// MaxRequestBodyBytes caps incoming request body size (default: DefaultMaxRequestBodyBytes / 32 MiB).
 	MaxRequestBodyBytes int64 `yaml:"max_request_body_bytes"`
@@ -506,11 +527,14 @@ func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator, opts ..
 		breakers[p.Name] = NewCircuitBreaker(cbCfg)
 	}
 
-	maxContentLen := cfg.MaxContentLen
-	if maxContentLen == 0 {
-		maxContentLen = DefaultMaxContentLen
-	} else if maxContentLen < 0 {
-		maxContentLen = 0 // 0 = unlimited
+	maxContentLen := 0
+	if cfg.IncludeContent {
+		maxContentLen = cfg.MaxContentLen
+		if maxContentLen == 0 {
+			maxContentLen = DefaultMaxContentLen
+		} else if maxContentLen < 0 {
+			maxContentLen = 0 // 0 = unlimited
+		}
 	}
 
 	maxRequestBodyBytes := cfg.MaxRequestBodyBytes
@@ -535,6 +559,9 @@ func New(cfg Config, submitter SpanSubmitter, calc *costcalc.Calculator, opts ..
 		thoughtSigs:         NewThoughtSignatureStore(15 * time.Minute),
 		client:              newUpstreamHTTPClient(cfg),
 		maxContentLen:       maxContentLen,
+		includeContent:      cfg.IncludeContent,
+		strictSABudget:      cfg.StrictSABudget,
+		metrics:             cfg.Metrics,
 		maxRequestBodyBytes: maxRequestBodyBytes,
 		passthroughHeaders:  passthroughHeaders,
 	}
@@ -606,8 +633,39 @@ func (p *Proxy) SetCatalog(c catalog.ModelCatalogStore) {
 }
 
 // SetSpendOutbox sets the optional spend outbox for durable DeductSpend retries (CRIT-3).
-func (p *Proxy) SetSpendOutbox(o *spendoutbox.Outbox) {
+func (p *Proxy) SetSpendOutbox(o storage.SpendOutbox) {
+	p.setupMu.Lock()
+	defer p.setupMu.Unlock()
 	p.spendOutbox = o
+}
+
+// SetStrictSABudget configures whether failed service-account budget
+// auto-provisioning fails closed with HTTP 503 instead of failing open.
+func (p *Proxy) SetStrictSABudget(strict bool) {
+	p.setupMu.Lock()
+	defer p.setupMu.Unlock()
+	p.strictSABudget = strict
+}
+
+// WithStrictSABudget configures StrictSABudget during proxy construction.
+func WithStrictSABudget(strict bool) Option {
+	return func(p *Proxy) {
+		p.strictSABudget = strict
+	}
+}
+
+// SetMetrics attaches OTel ProxyMetrics instruments to the proxy.
+func (p *Proxy) SetMetrics(m *candelaotel.ProxyMetrics) {
+	p.setupMu.Lock()
+	defer p.setupMu.Unlock()
+	p.metrics = m
+}
+
+// WithMetrics attaches OTel ProxyMetrics instruments during proxy construction.
+func WithMetrics(m *candelaotel.ProxyMetrics) Option {
+	return func(p *Proxy) {
+		p.metrics = m
+	}
 }
 
 // SetSADefaultBudget sets the default daily budget for service accounts
@@ -702,7 +760,7 @@ func (p *Proxy) MaxContentLen() int {
 }
 
 func (p *Proxy) sanitizeSpanContent(s string) string {
-	if s == "" {
+	if !p.includeContent || s == "" {
 		return ""
 	}
 	return SanitizeSpanContent(s, p.maxContentLen)
@@ -1081,8 +1139,57 @@ func parseBaggageHeaders(values []string) (tenantID, jobID string) {
 	return attribution.ParseBaggageHeaders(values)
 }
 
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.statusCode == 0 {
+		w.statusCode = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+	if w.statusCode == 0 {
+		w.statusCode = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
+	providerLabel := "unknown"
+	var scw *statusCaptureWriter
+	if p.metrics != nil {
+		scw = &statusCaptureWriter{ResponseWriter: w}
+		w = scw
+		p.metrics.ActiveRequests.Add(r.Context(), 1)
+		defer func() {
+			statusCode := scw.statusCode
+			if statusCode == 0 {
+				statusCode = http.StatusOK
+			}
+			attrs := metric.WithAttributes(
+				attribute.String("provider", providerLabel),
+				attribute.Int("status_code", statusCode),
+			)
+			p.metrics.ActiveRequests.Add(context.Background(), -1)
+			p.metrics.RequestTotal.Add(context.Background(), 1, attrs)
+			p.metrics.RequestDuration.Record(context.Background(), time.Since(startTime).Seconds(), attrs)
+		}()
+	}
 
 	// Generate or accept request ID.
 	// CRITICAL: Validate to prevent log/trace injection.
@@ -1141,6 +1248,7 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	providerName := parts[0]
+	providerLabel = providerName
 	upstreamPath := "/" + parts[1]
 
 	provider, ok := p.providers[providerName]
@@ -1431,6 +1539,14 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 					return nil, nil
 				})
 				if provErr != nil {
+					if p.strictSABudget {
+						slog.Error("sa_budget: auto-provision failed, rejecting request (strict_sa_budget=true)",
+							"sa_id", effectiveUserID,
+							"default_daily_usd", p.saDefaultBudgetUSD,
+							"error", provErr)
+						ProxyErrorResponse(w, http.StatusServiceUnavailable, "service account budget provisioning failed — try again shortly", "service_error")
+						return
+					}
 					// Fail-open: allow this request, log the error.
 					slog.Error("sa_budget: auto-provision failed, allowing request",
 						"sa_id", effectiveUserID,
@@ -1442,6 +1558,12 @@ func (p *Proxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 			// Re-check budget now that it's provisioned.
 			check, err = p.users.CheckBudget(r.Context(), effectiveUserID, checkAmount)
 			if err != nil || check == nil {
+				if p.strictSABudget {
+					slog.Error("sa_budget: re-check failed after provision, rejecting request (strict_sa_budget=true)",
+						"sa_id", effectiveUserID, "error", err)
+					ProxyErrorResponse(w, http.StatusServiceUnavailable, "service account budget check failed — try again shortly", "service_error")
+					return
+				}
 				slog.Error("sa_budget: re-check failed after provision, allowing request",
 					"sa_id", effectiveUserID, "error", err)
 				goto skipBudget
@@ -2189,6 +2311,9 @@ func (p *Proxy) handleStandardResponse(
 		default:
 			spanCancel()
 			p.droppedSpans.Add(1)
+			if p.metrics != nil {
+				p.metrics.DroppedSpans.Add(context.Background(), 1)
+			}
 			slog.Warn("span dropped: too many pending", "provider", provider.Name, "request_id", requestID)
 		}
 	} else {
@@ -2384,6 +2509,9 @@ func (p *Proxy) handleStreamingResponse(
 		default:
 			spanCancel()
 			p.droppedSpans.Add(1)
+			if p.metrics != nil {
+				p.metrics.DroppedSpans.Add(context.Background(), 1)
+			}
 			slog.Warn("streaming span dropped: too many pending", "provider", provider.Name, "request_id", requestID)
 		}
 	} else {
@@ -2558,6 +2686,9 @@ func (p *Proxy) deductBudget(ctx context.Context, provider Provider, model, user
 		})
 	default:
 		p.droppedAsync.Add(1)
+		if p.metrics != nil {
+			p.metrics.DroppedAsync.Add(context.Background(), 1)
+		}
 		slog.Debug("async op dropped: too many pending", "op", "touch_last_active", "user_id", userID)
 	}
 
@@ -2585,6 +2716,9 @@ func (p *Proxy) deductBudget(ctx context.Context, provider Provider, model, user
 			})
 		default:
 			p.droppedAsync.Add(1)
+			if p.metrics != nil {
+				p.metrics.DroppedAsync.Add(context.Background(), 1)
+			}
 			slog.Debug("async op dropped: too many pending", "op", "budget_notify", "user_id", userID)
 		}
 	}
@@ -2713,6 +2847,29 @@ func (p *Proxy) buildSpan(ctx context.Context, params spanParams) {
 
 	if p.submitter != nil {
 		p.submitter.SubmitBatch([]storage.Span{span})
+	}
+	if p.metrics != nil {
+		attrs := metric.WithAttributes(
+			attribute.String("provider", params.provider.Name),
+			attribute.String("model", params.model),
+		)
+		truePromptTokens := params.promptTokens
+		if truePromptTokens <= 0 {
+			truePromptTokens = params.inputTokens + params.cacheTokens.CacheReadTokens + params.cacheTokens.CacheCreationTokens
+		}
+		rawTotalTokens := truePromptTokens + params.outputTokens
+		if rawTotalTokens > 0 {
+			p.metrics.TokensProcessed.Add(context.Background(), rawTotalTokens, attrs)
+		}
+		if truePromptTokens > 0 {
+			p.metrics.PromptTokens.Add(context.Background(), truePromptTokens, attrs)
+		}
+		if params.cacheTokens.CacheReadTokens > 0 {
+			p.metrics.CacheReadTokens.Add(context.Background(), params.cacheTokens.CacheReadTokens, attrs)
+		}
+		if cost > 0 {
+			p.metrics.CostUSD.Add(context.Background(), cost, attrs)
+		}
 	}
 
 	slog.Info("proxy request completed",

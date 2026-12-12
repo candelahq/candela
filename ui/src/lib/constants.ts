@@ -18,7 +18,7 @@ export const API_BASE_URL =
  * 1. Create ProjectContext with React.createContext()
  * 2. Add project selector UI component in header
  * 3. Replace DEFAULT_PROJECT_ID references with useProject() hook
- * 4. Persist selected project in localStorage
+ * 4. Persist selected project in server-side preferences / React context
  *
  * All API calls that include projectId parameter can be easily found by searching:
  * "DEFAULT_PROJECT_ID" in the codebase for future refactoring.

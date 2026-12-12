@@ -1,6 +1,7 @@
 package storage_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -48,5 +49,29 @@ func TestPageCursor_InvalidToken(t *testing.T) {
 	_, err = storage.DecodePageCursor("bm90LWpzb24") // base64 of "not-json"
 	if err == nil {
 		t.Fatal("expected error for non-JSON token")
+	}
+}
+
+func TestPageCursor_NonFiniteSortFloatStripped(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		v := bad
+		tok := storage.EncodePageCursor(storage.PageCursor{
+			Timestamp: time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC),
+			ID:        "trace-1",
+			SortFloat: &v,
+		})
+		if tok == "" {
+			t.Fatalf("expected non-empty token for non-finite %v", bad)
+		}
+		decoded, err := storage.DecodePageCursor(tok)
+		if err != nil {
+			t.Fatalf("DecodePageCursor(%v): %v", bad, err)
+		}
+		if decoded.SortFloat != nil {
+			t.Fatalf("expected nil SortFloat for %v, got %v", bad, *decoded.SortFloat)
+		}
+		if decoded.ID != "trace-1" {
+			t.Fatalf("ID = %q, want trace-1", decoded.ID)
+		}
 	}
 }

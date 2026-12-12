@@ -158,7 +158,12 @@ func verifyRegistered(ctx context.Context, w http.ResponseWriter, user *User, us
 		return true
 	}
 	if err := userAuth(ctx, user.Email); err != nil {
-		if errors.Is(err, ErrNotRegistered) {
+		var forbiddenErr *ForbiddenError
+		if errors.As(err, &forbiddenErr) {
+			slog.Warn("authenticated user forbidden — access denied",
+				"email", user.Email, "uid", user.ID, "error", err)
+			writeError(w, http.StatusForbidden, forbiddenErr.Error())
+		} else if errors.Is(err, ErrNotRegistered) {
 			slog.Warn("authenticated but not registered — access denied",
 				"email", user.Email, "uid", user.ID)
 			writeError(w, http.StatusForbidden, "user not registered — contact your admin")

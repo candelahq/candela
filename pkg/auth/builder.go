@@ -120,7 +120,11 @@ func buildResolver(ctx context.Context, cfg ResolverEntry, opts BuildOptions) (I
 		return NewFirebaseResolver(opts.FirebaseVerifier), nil
 
 	case "google_oidc":
-		return NewGoogleOIDCResolver(opts.CloudRunAudience, opts.SAAllowlist), nil
+		aud := cfg.Audience
+		if aud == "" {
+			aud = opts.CloudRunAudience
+		}
+		return NewGoogleOIDCResolver(aud, opts.SAAllowlist), nil
 
 	case "google_oauth":
 		return NewGoogleOAuthResolver(DefaultAccessTokenValidator(), opts.SAAllowlist), nil

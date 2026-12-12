@@ -2,15 +2,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { useForecast } from "../useForecast";
 
-const mockGetIdToken = vi.fn();
-let mockCurrentUser: { uid: string; getIdToken: typeof mockGetIdToken } | null = null;
+let mockAuthState: {
+  user: { id: string; email: string; role: string } | null;
+  loading: boolean;
+} = {
+  user: { id: "user-123", email: "user@example.com", role: "developer" },
+  loading: false,
+};
 
-vi.mock("@/lib/firebase", () => ({
-  get firebaseAuth() {
-    return {
-      currentUser: mockCurrentUser,
-    };
-  },
+vi.mock("@/components/AuthProvider", () => ({
+  useAuth: () => mockAuthState,
 }));
 
 vi.mock("@/lib/constants", () => ({
@@ -22,10 +23,9 @@ describe("useForecast", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGetIdToken.mockResolvedValue("mock-firebase-token");
-    mockCurrentUser = {
-      uid: "user-123",
-      getIdToken: mockGetIdToken,
+    mockAuthState = {
+      user: { id: "user-123", email: "user@example.com", role: "developer" },
+      loading: false,
     };
   });
 
@@ -34,8 +34,8 @@ describe("useForecast", () => {
     vi.restoreAllMocks();
   });
 
-  it("returns unauthenticated error when no firebase user", async () => {
-    mockCurrentUser = null;
+  it("returns unauthenticated error when no BFF user", async () => {
+    mockAuthState = { user: null, loading: false };
     const { result } = renderHook(() => useForecast());
 
     await waitFor(() => expect(result.current.loading).toBe(false));
@@ -44,7 +44,7 @@ describe("useForecast", () => {
     expect(result.current.forecast).toBeNull();
   });
 
-  it("fetches and parses forecast data successfully", async () => {
+  it("fetches and parses forecast data successfully using credentials: include", async () => {
     const mockApiResponse = {
       burn_rate_usd_per_hour: 0.45,
       projected_eod_spend_usd: 12.5,
@@ -83,8 +83,8 @@ describe("useForecast", () => {
     expect(global.fetch).toHaveBeenCalledWith(
       "http://localhost:8181/api/v1/users/user-123/budget-forecast",
       expect.objectContaining({
-        headers: { Authorization: "Bearer mock-firebase-token" },
-      })
+        credentials: "include",
+      }),
     );
   });
 

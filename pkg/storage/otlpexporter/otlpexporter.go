@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/candelahq/candela/pkg/storage"
@@ -18,12 +21,13 @@ var _ storage.SpanWriter = (*Writer)(nil)
 
 // Config holds OTLP export configuration.
 type Config struct {
-	Endpoint    string            `yaml:"endpoint"`    // e.g. "http://localhost:4318"
-	Protocol    string            `yaml:"protocol"`    // "http" (default) or "grpc"
-	Headers     map[string]string `yaml:"headers"`     // optional static headers
-	Insecure    bool              `yaml:"insecure"`    // skip TLS verification
-	Compression string            `yaml:"compression"` // "gzip" (default) or "none"
-	TimeoutSec  int               `yaml:"timeout_sec"` // per-export timeout (default: 30)
+	Endpoint       string            `yaml:"endpoint"`        // e.g. "http://localhost:4318"
+	Protocol       string            `yaml:"protocol"`        // "http" (default) or "grpc"
+	Headers        map[string]string `yaml:"headers"`         // optional static headers
+	Insecure       bool              `yaml:"insecure"`        // skip TLS verification
+	Compression    string            `yaml:"compression"`     // "gzip" (default) or "none"
+	TimeoutSec     int               `yaml:"timeout_sec"`     // per-export timeout (default: 30)
+	IncludeContent bool              `yaml:"include_content"` // default: false (Zero-PHI)
 
 	// TokenSource provides auto-refreshing OAuth2 tokens for authentication.
 	// When set, a fresh token is injected via the Authorization header on every
@@ -34,12 +38,87 @@ type Config struct {
 
 // Writer exports Candela spans as OTLP traces to any OTel-compatible backend.
 type Writer struct {
-	client  otlptrace.Client
-	timeout time.Duration
+	client         otlptrace.Client
+	timeout        time.Duration
+	includeContent bool
+}
+
+func applyOTLPEnvDefaults(cfg *Config) (endpointFromGenericEnv bool) {
+	if cfg.Endpoint == "" {
+		if v := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); v != "" {
+			cfg.Endpoint = v
+		} else if v := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); v != "" {
+			cfg.Endpoint = v
+			endpointFromGenericEnv = true
+		}
+	}
+	if cfg.Protocol == "" {
+		if v := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"); v != "" {
+			cfg.Protocol = v
+		} else if v := os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"); v != "" {
+			cfg.Protocol = v
+		}
+		if strings.EqualFold(cfg.Protocol, "http/protobuf") || strings.EqualFold(cfg.Protocol, "http/json") {
+			cfg.Protocol = "http"
+		}
+	}
+	if len(cfg.Headers) == 0 {
+		rawHdrs := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
+		if rawHdrs == "" {
+			rawHdrs = os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")
+		}
+		if rawHdrs != "" {
+			cfg.Headers = parseOTLPHeadersEnv(rawHdrs)
+		}
+	}
+	if cfg.Compression == "" {
+		if v := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"); v != "" {
+			cfg.Compression = v
+		} else if v := os.Getenv("OTEL_EXPORTER_OTLP_COMPRESSION"); v != "" {
+			cfg.Compression = v
+		}
+	}
+	if cfg.TimeoutSec <= 0 {
+		rawTimeout := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
+		if rawTimeout == "" {
+			rawTimeout = os.Getenv("OTEL_EXPORTER_OTLP_TIMEOUT")
+		}
+		if rawTimeout != "" {
+			if ms, err := strconv.Atoi(strings.TrimSpace(rawTimeout)); err == nil && ms > 0 {
+				sec := (ms + 999) / 1000
+				cfg.TimeoutSec = sec
+			}
+		}
+	}
+	return endpointFromGenericEnv
+}
+
+func parseOTLPHeadersEnv(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+		if unescaped, err := url.PathUnescape(v); err == nil {
+			v = unescaped
+		}
+		if k != "" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // New creates a new OTLP span writer.
 func New(ctx context.Context, cfg Config) (*Writer, error) {
+	endpointFromGenericEnv := applyOTLPEnvDefaults(&cfg)
 	if cfg.Endpoint == "" {
 		return nil, fmt.Errorf("otlpexporter: endpoint is required")
 	}
@@ -60,7 +139,7 @@ func New(ctx context.Context, cfg Config) (*Writer, error) {
 
 	switch cfg.Protocol {
 	case "http":
-		client, err = newHTTPClient(cfg)
+		client, err = newHTTPClient(cfg, endpointFromGenericEnv)
 	case "grpc":
 		return nil, fmt.Errorf("otlpexporter: gRPC support not yet implemented (use protocol: http)")
 	default:
@@ -79,11 +158,13 @@ func New(ctx context.Context, cfg Config) (*Writer, error) {
 		"endpoint", cfg.Endpoint,
 		"protocol", cfg.Protocol,
 		"compression", cfg.Compression,
-		"timeout_sec", cfg.TimeoutSec)
+		"timeout_sec", cfg.TimeoutSec,
+		"include_content", cfg.IncludeContent)
 
 	return &Writer{
-		client:  client,
-		timeout: timeout,
+		client:         client,
+		timeout:        timeout,
+		includeContent: cfg.IncludeContent,
 	}, nil
 }
 
@@ -97,7 +178,7 @@ func (w *Writer) IngestSpans(ctx context.Context, spans []storage.Span) error {
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
 
-	resourceSpans := spansToResourceSpans(spans)
+	resourceSpans := spansToResourceSpans(spans, w.includeContent)
 
 	if err := w.client.UploadTraces(ctx, resourceSpans); err != nil {
 		return fmt.Errorf("otlpexporter: upload failed: %w", err)
@@ -118,11 +199,19 @@ func (w *Writer) Close() error {
 }
 
 // newHTTPClient creates an OTLP/HTTP trace client.
-func newHTTPClient(cfg Config) (otlptrace.Client, error) {
+func newHTTPClient(cfg Config, endpointFromGenericEnv bool) (otlptrace.Client, error) {
 	endpoint := cfg.Endpoint
-	if u, err := url.Parse(endpoint); err == nil && (u.Path == "" || u.Path == "/") {
-		u.Path = "/v1/traces"
-		endpoint = u.String()
+	if u, err := url.Parse(endpoint); err == nil {
+		if endpointFromGenericEnv {
+			trimmed := strings.TrimRight(u.Path, "/")
+			if !strings.HasSuffix(trimmed, "/v1/traces") {
+				u.Path = trimmed + "/v1/traces"
+				endpoint = u.String()
+			}
+		} else if u.Path == "" || u.Path == "/" {
+			u.Path = "/v1/traces"
+			endpoint = u.String()
+		}
 	}
 
 	opts := []otlptracehttp.Option{

@@ -29,6 +29,7 @@ import (
 	"cloud.google.com/go/compute/metadata"
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
+	"github.com/go-sql-driver/mysql"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -518,15 +519,18 @@ func main() {
 	slog.SetDefault(logger)
 	slog.Log(context.Background(), logLevel, "log level configured", "level", logLevel.String())
 
-	cfg, err := loadConfig()
+	cliFlags, err := parseCLIFlags(os.Args[1:])
+	if err != nil {
+		slog.Error("invalid CLI flags", "error", err)
+		os.Exit(1)
+	}
+
+	cfg, err := loadConfigFromPath(cliFlags.configPath)
 	if err != nil {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
-	if err := applyCLIFlags(cfg, os.Args[1:]); err != nil {
-		slog.Error("invalid CLI flags", "error", err)
-		os.Exit(1)
-	}
+	cliFlags.apply(cfg)
 	logEffectiveConfig(cfg)
 	// Check for deprecated config fields and warn the operator.
 	if v := cfg.Proxy.VertexAI; v.DeprecatedCachingMode != "" || v.DeprecatedCacheTTL != "" || v.DeprecatedPromptCaching != nil {
@@ -1865,11 +1869,26 @@ func parseConfig(data []byte) (*Config, error) {
 		}
 	}
 
+	if cfg.Server.Port == 0 || cfg.Server.Port == 8181 {
+		if env := os.Getenv("PORT"); env != "" {
+			if val, err := strconv.Atoi(env); err == nil && val > 0 {
+				cfg.Server.Port = val
+			}
+		}
+	}
 	if cfg.Server.Port == 0 {
 		cfg.Server.Port = 8181
 	}
 	if env := os.Getenv("CANDELA_ADMIN_ADDR"); env != "" {
 		cfg.Server.AdminAddr = env
+	} else if cfg.Server.AdminAddr == "" {
+		if env := strings.TrimSpace(os.Getenv("ADMIN_PORT")); env != "" {
+			if strings.Contains(env, ":") {
+				cfg.Server.AdminAddr = env
+			} else {
+				cfg.Server.AdminAddr = ":" + env
+			}
+		}
 	}
 	if env := os.Getenv("CANDELA_STORAGE_BACKEND"); env != "" {
 		cfg.Storage.Backend = env
@@ -1881,9 +1900,13 @@ func parseConfig(data []byte) (*Config, error) {
 		cfg.Storage.SQLite.Path = cfg.Storage.SQLite.DSN
 	}
 
-	// Postgres storage & pool env overrides.
+	// Postgres storage & pool env overrides (fall back to standard DATABASE_URL).
 	if env := os.Getenv("CANDELA_POSTGRES_DSN"); env != "" {
 		cfg.Storage.Postgres.DSN = env
+	} else if cfg.Storage.Postgres.DSN == "" {
+		if env := os.Getenv("DATABASE_URL"); env != "" {
+			cfg.Storage.Postgres.DSN = env
+		}
 	}
 	if env := os.Getenv("CANDELA_POSTGRES_MAX_CONNS"); env != "" {
 		if val, err := strconv.ParseInt(env, 10, 32); err == nil && val > 0 {
@@ -1896,7 +1919,7 @@ func parseConfig(data []byte) (*Config, error) {
 		}
 	}
 
-	// Doris env overrides.
+	// Doris env overrides (including mounted password files & host/user split env).
 	if env := os.Getenv("CANDELA_DORIS_FE_URL"); env != "" {
 		cfg.Storage.Doris.FEURL = env
 	}
@@ -1914,6 +1937,51 @@ func parseConfig(data []byte) (*Config, error) {
 	}
 	if env := os.Getenv("CANDELA_DORIS_PASSWORD"); env != "" {
 		cfg.Storage.Doris.Password = env
+	} else if cfg.Storage.Doris.Password == "" {
+		if passFile := os.Getenv("CANDELA_DORIS_PASSWORD_FILE"); passFile != "" {
+			secret, err := readSecretFileTrimmed(passFile)
+			if err != nil {
+				return nil, fmt.Errorf("reading CANDELA_DORIS_PASSWORD_FILE: %w", err)
+			}
+			cfg.Storage.Doris.Password = secret
+		}
+	}
+	if cfg.Storage.Doris.ReaderDSN == "" {
+		if readerHost := strings.TrimSpace(os.Getenv("CANDELA_DORIS_READER_HOST")); readerHost != "" {
+			readerUser := strings.TrimSpace(os.Getenv("CANDELA_DORIS_READER_USER"))
+			if readerUser == "" {
+				readerUser = cfg.Storage.Doris.Username
+			}
+			readerPass := os.Getenv("CANDELA_DORIS_READER_PASSWORD")
+			if readerPass == "" {
+				if passFile := os.Getenv("CANDELA_DORIS_READER_PASSWORD_FILE"); passFile != "" {
+					secret, err := readSecretFileTrimmed(passFile)
+					if err != nil {
+						return nil, fmt.Errorf("reading CANDELA_DORIS_READER_PASSWORD_FILE: %w", err)
+					}
+					readerPass = secret
+				}
+			}
+			if readerPass == "" {
+				readerPass = cfg.Storage.Doris.Password
+			}
+			dbName := cfg.Storage.Doris.Database
+			if dbName == "" {
+				dbName = "candela"
+			}
+			hostPort := readerHost
+			if !strings.Contains(hostPort, ":") {
+				hostPort += ":9030"
+			}
+			mysqlCfg := mysql.NewConfig()
+			mysqlCfg.User = readerUser
+			mysqlCfg.Passwd = readerPass
+			mysqlCfg.Net = "tcp"
+			mysqlCfg.Addr = hostPort
+			mysqlCfg.DBName = dbName
+			mysqlCfg.ParseTime = true
+			cfg.Storage.Doris.ReaderDSN = mysqlCfg.FormatDSN()
+		}
 	}
 	if env := os.Getenv("CANDELA_DORIS_ALLOWED_BE_HOST_PATTERN"); env != "" {
 		cfg.Storage.Doris.AllowedBEHostPattern = env
@@ -1930,6 +1998,9 @@ func parseConfig(data []byte) (*Config, error) {
 	}
 	if cfg.Catalog.Backend == "" {
 		cfg.Catalog.Backend = "config"
+	}
+	if cfg.Catalog.Backend == "postgres" && cfg.Catalog.Postgres.DSN == "" {
+		cfg.Catalog.Postgres.DSN = cfg.Storage.Postgres.DSN
 	}
 
 	// Budget timezone: env var override (no default — empty means UTC).
@@ -2025,26 +2096,100 @@ func parseConfig(data []byte) (*Config, error) {
 		cfg.Auth.AdminRoleValue = env
 	}
 	cfg.Auth.BFF.ApplyEnvOverrides()
+	applyResolverEnvOverrides(&cfg)
 
 	return &cfg, nil
 }
 
-// applyCLIFlags parses supported CLI flags (--backend, --admin-addr) and applies
-// any explicitly provided values over config/environment defaults.
-func applyCLIFlags(cfg *Config, args []string) error {
+func readSecretFileTrimmed(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func applyResolverEnvOverrides(cfg *Config) {
+	oidcIssuer := strings.TrimSpace(os.Getenv("CANDELA_OIDC_ISSUER"))
+	oidcAudience := strings.TrimSpace(os.Getenv("CANDELA_OIDC_AUDIENCE"))
+	if oidcIssuer != "" || oidcAudience != "" {
+		if cfg.Auth.BFF.Enabled && cfg.Auth.BFF.Issuer == "" && oidcIssuer != "" {
+			cfg.Auth.BFF.Issuer = oidcIssuer
+		}
+		found := false
+		for i := range cfg.Auth.Resolvers {
+			if cfg.Auth.Resolvers[i].Type == "oidc" {
+				found = true
+				if oidcIssuer != "" {
+					cfg.Auth.Resolvers[i].Issuer = oidcIssuer
+				}
+				if oidcAudience != "" {
+					cfg.Auth.Resolvers[i].Audience = oidcAudience
+				}
+			}
+		}
+		if !found && oidcIssuer != "" {
+			cfg.Auth.Resolvers = append(cfg.Auth.Resolvers, auth.ResolverEntry{
+				Type:     "oidc",
+				Issuer:   oidcIssuer,
+				Audience: oidcAudience,
+			})
+		}
+	}
+
+	if googleAud := strings.TrimSpace(os.Getenv("CANDELA_GOOGLE_OIDC_AUDIENCE")); googleAud != "" {
+		found := false
+		for i := range cfg.Auth.Resolvers {
+			if cfg.Auth.Resolvers[i].Type == "google_oidc" {
+				found = true
+				cfg.Auth.Resolvers[i].Audience = googleAud
+			}
+		}
+		if !found {
+			cfg.Auth.Resolvers = append(cfg.Auth.Resolvers, auth.ResolverEntry{
+				Type:     "google_oidc",
+				Audience: googleAud,
+			})
+		}
+	}
+}
+
+type cliFlags struct {
+	configPath string
+	backend    string
+	adminAddr  string
+}
+
+func (f cliFlags) apply(cfg *Config) {
+	if f.backend != "" {
+		cfg.Storage.Backend = f.backend
+	}
+	if f.adminAddr != "" {
+		cfg.Server.AdminAddr = f.adminAddr
+	}
+}
+
+func parseCLIFlags(args []string) (cliFlags, error) {
+	var f cliFlags
 	fs := flag.NewFlagSet("candela-server", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	backendFlag := fs.String("backend", "", "Storage backend (duckdb, sqlite, bigquery, postgres, doris, tiered)")
-	adminAddrFlag := fs.String("admin-addr", "", "Admin/metrics HTTP listen address (e.g. :9090)")
+	fs.StringVar(&f.configPath, "config", "", "Path to Candela YAML config file")
+	fs.StringVar(&f.backend, "backend", "", "Storage backend (duckdb, sqlite, bigquery, postgres, doris, tiered)")
+	fs.StringVar(&f.adminAddr, "admin-addr", "", "Admin/metrics HTTP listen address (e.g. :9090)")
 	if err := fs.Parse(args); err != nil {
+		return cliFlags{}, err
+	}
+	return f, nil
+}
+
+// applyCLIFlags parses supported CLI flags (--config, --backend, --admin-addr) and applies
+// any explicitly provided values over config/environment defaults.
+func applyCLIFlags(cfg *Config, args []string) error {
+	f, err := parseCLIFlags(args)
+	if err != nil {
 		return err
 	}
-	if *backendFlag != "" {
-		cfg.Storage.Backend = *backendFlag
-	}
-	if *adminAddrFlag != "" {
-		cfg.Server.AdminAddr = *adminAddrFlag
-	}
+	f.apply(cfg)
 	return nil
 }
 
@@ -2059,7 +2204,14 @@ func splitCommaTrimmed(raw string) []string {
 }
 
 func loadConfig() (*Config, error) {
-	cfgPath := os.Getenv("CANDELA_CONFIG")
+	return loadConfigFromPath("")
+}
+
+func loadConfigFromPath(explicitPath string) (*Config, error) {
+	cfgPath := explicitPath
+	if cfgPath == "" {
+		cfgPath = os.Getenv("CANDELA_CONFIG")
+	}
 	if cfgPath == "" {
 		cfgPath = "config.yaml"
 	}

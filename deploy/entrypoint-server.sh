@@ -1,13 +1,20 @@
 #!/bin/sh
 # Candela server entrypoint — Go backend only.
-# Generates config.yaml from environment variables at startup.
+# Uses a pre-mounted CANDELA_CONFIG when present and readable; otherwise
+# generates config.yaml from environment variables into writable /tmp (safe
+# under readOnlyRootFilesystem: true).
 # This avoids baking secrets into the container image.
 
 set -e
 
+if [ -n "${CANDELA_CONFIG:-}" ] && [ -r "$CANDELA_CONFIG" ]; then
+  echo "Starting Candela server with mounted config: $CANDELA_CONFIG"
+  exec /usr/local/bin/candela-server --config "$CANDELA_CONFIG" "$@"
+fi
+
 # ── Generate config from environment variables ──
-CONFIG_PATH="/etc/candela/config.yaml"
-mkdir -p /etc/candela
+CONFIG_PATH="${CANDELA_GENERATED_CONFIG:-/tmp/candela-config.yaml}"
+mkdir -p "$(dirname "$CONFIG_PATH")"
 
 cat > "$CONFIG_PATH" <<EOF
 server:
@@ -129,5 +136,5 @@ EOF
 
 export CANDELA_CONFIG="$CONFIG_PATH"
 
-echo "Starting Candela server on :8181..."
-exec /usr/local/bin/candela-server
+echo "Starting Candela server on :${PORT:-8181}..."
+exec /usr/local/bin/candela-server "$@"

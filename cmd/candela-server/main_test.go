@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -707,5 +709,93 @@ func TestAdminMuxAndCORSCredentials(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
 		t.Errorf("Access-Control-Allow-Credentials = %q, want true", got)
+	}
+}
+
+func TestParseConfig_ContainerEnvFallbacksAndPasswordFiles(t *testing.T) {
+	dir := t.TempDir()
+	writerPassFile := filepath.Join(dir, "doris-writer-pw")
+	readerPassFile := filepath.Join(dir, "doris-reader-pw")
+	if err := os.WriteFile(writerPassFile, []byte("  writer-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readerPassFile, []byte("reader-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PORT", "8080")
+	t.Setenv("ADMIN_PORT", "9090")
+	t.Setenv("DATABASE_URL", "postgres://app:pw@pg.internal:5432/candela")
+	t.Setenv("CANDELA_CATALOG_BACKEND", "postgres")
+	t.Setenv("CANDELA_DORIS_DATABASE", "analytics")
+	t.Setenv("CANDELA_DORIS_USERNAME", "doris_writer")
+	t.Setenv("CANDELA_DORIS_PASSWORD_FILE", writerPassFile)
+	t.Setenv("CANDELA_DORIS_READER_HOST", "doris-fe.internal")
+	t.Setenv("CANDELA_DORIS_READER_USER", "doris_reader")
+	t.Setenv("CANDELA_DORIS_READER_PASSWORD_FILE", readerPassFile)
+	t.Setenv("CANDELA_OIDC_ISSUER", "https://issuer.example.com")
+	t.Setenv("CANDELA_OIDC_AUDIENCE", "candela-api")
+	t.Setenv("CANDELA_GOOGLE_OIDC_AUDIENCE", "https://candela.example.com")
+
+	// PORT=8080 overrides default port 8181 when YAML left port unset or 8181.
+	yamlDefault := []byte("server:\n  port: 8181\n")
+	cfg, err := parseConfig(yamlDefault)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.Server.Port != 8080 {
+		t.Errorf("Server.Port = %d, want 8080", cfg.Server.Port)
+	}
+	if cfg.Server.AdminAddr != ":9090" {
+		t.Errorf("Server.AdminAddr = %q, want :9090", cfg.Server.AdminAddr)
+	}
+	if cfg.Storage.Postgres.DSN != "postgres://app:pw@pg.internal:5432/candela" {
+		t.Errorf("Postgres DSN = %q", cfg.Storage.Postgres.DSN)
+	}
+	if cfg.Catalog.Postgres.DSN != cfg.Storage.Postgres.DSN {
+		t.Errorf("Catalog Postgres DSN = %q, want %q", cfg.Catalog.Postgres.DSN, cfg.Storage.Postgres.DSN)
+	}
+	if cfg.Storage.Doris.Password != "writer-secret" {
+		t.Errorf("Doris Password = %q, want writer-secret", cfg.Storage.Doris.Password)
+	}
+	wantReaderDSN := "doris_reader:reader-secret@tcp(doris-fe.internal:9030)/analytics?parseTime=true"
+	if cfg.Storage.Doris.ReaderDSN != wantReaderDSN {
+		t.Errorf("Doris ReaderDSN = %q, want %q", cfg.Storage.Doris.ReaderDSN, wantReaderDSN)
+	}
+	if len(cfg.Auth.Resolvers) != 2 {
+		t.Fatalf("expected 2 resolvers injected from env, got %+v", cfg.Auth.Resolvers)
+	}
+	if cfg.Auth.Resolvers[0].Type != "oidc" || cfg.Auth.Resolvers[0].Issuer != "https://issuer.example.com" || cfg.Auth.Resolvers[0].Audience != "candela-api" {
+		t.Errorf("OIDC resolver mismatch: %+v", cfg.Auth.Resolvers[0])
+	}
+	if cfg.Auth.Resolvers[1].Type != "google_oidc" || cfg.Auth.Resolvers[1].Audience != "https://candela.example.com" {
+		t.Errorf("google_oidc resolver mismatch: %+v", cfg.Auth.Resolvers[1])
+	}
+
+	// Explicit non-8181 YAML port must NOT be overwritten by PORT env var.
+	cfgCustomPort, err := parseConfig([]byte("server:\n  port: 9100\n"))
+	if err != nil {
+		t.Fatalf("parseConfig custom port failed: %v", err)
+	}
+	if cfgCustomPort.Server.Port != 9100 {
+		t.Errorf("explicit Server.Port = %d, want 9100", cfgCustomPort.Server.Port)
+	}
+
+	// --config flag loads explicit YAML path.
+	cfgPath := filepath.Join(dir, "mounted.yaml")
+	if err := os.WriteFile(cfgPath, []byte("server:\n  port: 9200\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flags, err := parseCLIFlags([]string{"--config", cfgPath, "--backend=postgres"})
+	if err != nil {
+		t.Fatalf("parseCLIFlags failed: %v", err)
+	}
+	loaded, err := loadConfigFromPath(flags.configPath)
+	if err != nil {
+		t.Fatalf("loadConfigFromPath failed: %v", err)
+	}
+	flags.apply(loaded)
+	if loaded.Server.Port != 9200 || loaded.Storage.Backend != "postgres" {
+		t.Errorf("loaded --config mismatch: port=%d backend=%q", loaded.Server.Port, loaded.Storage.Backend)
 	}
 }

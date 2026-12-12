@@ -1099,6 +1099,7 @@ func runForeground() {
 	// Register traces API endpoint (solo mode observability).
 	mux.Handle("/_local/api/traces", newTracesHandler(traceReader))
 	mux.Handle("/_local/api/leaderboard", newLeaderboardHandler(traceReader))
+	mux.Handle("/api/v1/leaderboard/tenants", newLeaderboardHandler(traceReader))
 	mux.Handle("/_local/api/watch", newWatchHandler(spanProc))
 
 	// Register runtime config API — cloudProxy is nil until built below.

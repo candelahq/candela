@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/candelahq/candela/pkg/storage"
 )
 
 // UserStore is the subset of storage.UserStore needed for spend retry.
@@ -17,7 +19,7 @@ type UserStore interface {
 // in the spend outbox. It follows the same lifecycle pattern as
 // pkg/proxy/worker.SyncWorker.
 type SpendSyncWorker struct {
-	outbox   *Outbox
+	outbox   storage.SpendOutbox
 	users    UserStore
 	interval time.Duration
 	maxAge   time.Duration
@@ -30,7 +32,7 @@ type SpendSyncWorker struct {
 
 // NewSpendSyncWorker creates a new background worker for retrying failed
 // spend deductions. Defaults: interval 10s, maxAge 24h.
-func NewSpendSyncWorker(outbox *Outbox, users UserStore, interval time.Duration) *SpendSyncWorker {
+func NewSpendSyncWorker(outbox storage.SpendOutbox, users UserStore, interval time.Duration) *SpendSyncWorker {
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}

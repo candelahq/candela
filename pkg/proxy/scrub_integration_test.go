@@ -31,11 +31,12 @@ func TestSpanContent_ScrubAndTruncateIntegration(t *testing.T) {
 	submitter := &mockSubmitter{}
 	calc := costcalc.New()
 
-	// Configure proxy with max_content_len = 120.
+	// Configure proxy with include_content=true and max_content_len = 120.
 	p, err := New(Config{
-		Providers:     []Provider{{Name: "anthropic", UpstreamURL: upstream.URL}},
-		ProjectID:     "test-project",
-		MaxContentLen: 120,
+		Providers:      []Provider{{Name: "anthropic", UpstreamURL: upstream.URL}},
+		ProjectID:      "test-project",
+		IncludeContent: true,
+		MaxContentLen:  120,
 	}, submitter, calc)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
@@ -137,10 +138,22 @@ func TestSpanContent_ScrubAndTruncateIntegration(t *testing.T) {
 	}
 }
 
-// TestSpanContent_DefaultMaxContentLen verifies that New() defaults maxContentLen
-// to DefaultMaxContentLen (1000) when 0 or unspecified (#590).
+// TestSpanContent_DefaultMaxContentLen verifies Zero-PHI defaults (IncludeContent=false)
+// and that IncludeContent=true defaults MaxContentLen to DefaultMaxContentLen (1000) (#590).
 func TestSpanContent_DefaultMaxContentLen(t *testing.T) {
-	p, err := New(Config{ProjectID: "test"}, &mockSubmitter{}, costcalc.New())
+	// Zero-PHI default: IncludeContent is false, MaxContentLen is 0 (no content captured).
+	pDefault, err := New(Config{ProjectID: "test"}, &mockSubmitter{}, costcalc.New())
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	if pDefault.MaxContentLen() != 0 {
+		t.Errorf("Zero-PHI default MaxContentLen = %d, want 0", pDefault.MaxContentLen())
+	}
+	if got := pDefault.sanitizeSpanContent("sensitive prompt"); got != "" {
+		t.Errorf("Zero-PHI sanitizeSpanContent = %q, want empty", got)
+	}
+
+	p, err := New(Config{ProjectID: "test", IncludeContent: true}, &mockSubmitter{}, costcalc.New())
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
@@ -149,7 +162,7 @@ func TestSpanContent_DefaultMaxContentLen(t *testing.T) {
 	}
 
 	// When set to -1, it becomes 0 (unlimited).
-	pUnlimited, err := New(Config{ProjectID: "test", MaxContentLen: -1}, &mockSubmitter{}, costcalc.New())
+	pUnlimited, err := New(Config{ProjectID: "test", IncludeContent: true, MaxContentLen: -1}, &mockSubmitter{}, costcalc.New())
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}

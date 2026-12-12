@@ -195,3 +195,24 @@ func TestAnthropicEntriesHaveProviderModelID(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateSeedFlags(t *testing.T) {
+	if err := validateSeedFlags("firestore", "", "", false); err == nil {
+		t.Error("expected error when firestore project-id missing")
+	}
+	if err := validateSeedFlags("firestore", "", "proj", false); err != nil {
+		t.Errorf("unexpected error for valid firestore flags: %v", err)
+	}
+	if err := validateSeedFlags("postgres", "", "", false); err == nil {
+		t.Error("expected error when postgres dsn missing")
+	}
+	if err := validateSeedFlags("postgres", "", "", true); err != nil {
+		t.Errorf("unexpected error for postgres dry-run without dsn: %v", err)
+	}
+	if err := validateSeedFlags("postgres", "postgres://localhost/candela", "", false); err != nil {
+		t.Errorf("unexpected error for valid postgres flags: %v", err)
+	}
+	if err := validateSeedFlags("invalid", "", "", false); err == nil {
+		t.Error("expected error for unknown backend")
+	}
+}

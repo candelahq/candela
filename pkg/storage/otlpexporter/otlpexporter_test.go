@@ -71,9 +71,57 @@ func TestIngestSpans_ExportError(t *testing.T) {
 // --- Config validation ---
 
 func TestNew_EmptyEndpoint(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
 	_, err := New(context.Background(), Config{})
 	if err == nil {
 		t.Error("expected error for empty endpoint")
+	}
+}
+
+func TestNew_EnvFallbackAndZeroPHI(t *testing.T) {
+	srv, getReceived := newOTLPTestServer(t)
+	defer srv.Close()
+
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=secret-123")
+
+	writer, err := New(context.Background(), Config{Insecure: true})
+	if err != nil {
+		t.Fatalf("New() with env fallback error: %v", err)
+	}
+	defer func() { _ = writer.Close() }()
+
+	now := time.Now()
+	err = writer.IngestSpans(context.Background(), []storage.Span{{
+		SpanID: "0000000000000001", TraceID: "00000000000000000000000000000001",
+		Name: "chat", Kind: storage.SpanKindLLM, StartTime: now, EndTime: now.Add(time.Millisecond),
+		GenAI: &storage.GenAIAttributes{
+			Provider:      "openai",
+			Model:         "gpt-4o",
+			InputContent:  "PHI prompt",
+			OutputContent: "PHI output",
+		},
+		Attributes: map[string]string{
+			"gen_ai.prompt":     "PHI attr prompt",
+			"gen_ai.completion": "PHI attr completion",
+			"http.request_id":   "req-ok",
+		},
+	}})
+	if err != nil {
+		t.Fatalf("IngestSpans() error: %v", err)
+	}
+
+	req := getReceived()
+	if req == nil || len(req.ResourceSpans) == 0 {
+		t.Fatal("expected OTLP export request")
+	}
+	attrs := req.ResourceSpans[0].ScopeSpans[0].Spans[0].Attributes
+	for _, a := range attrs {
+		if a.Key == "gen_ai.prompt" || a.Key == "gen_ai.completion" {
+			t.Errorf("PHI attribute %q leaked into OTLP span", a.Key)
+		}
 	}
 }
 

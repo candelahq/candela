@@ -117,6 +117,33 @@ func TestBuildResolverChain_GoogleOIDC(t *testing.T) {
 	if chain == nil {
 		t.Fatal("expected non-nil chain")
 	}
+
+	// Explicit cfg.Audience takes precedence over opts.CloudRunAudience.
+	rExplicit, err := buildResolver(context.Background(), ResolverEntry{
+		Type:     "google_oidc",
+		Audience: "https://custom-aud.example.com",
+	}, BuildOptions{CloudRunAudience: "https://fallback.run.app"})
+	if err != nil {
+		t.Fatalf("buildResolver: %v", err)
+	}
+	gr, ok := rExplicit.(*GoogleOIDCResolver)
+	if !ok {
+		t.Fatalf("expected *GoogleOIDCResolver, got %T", rExplicit)
+	}
+	if gr.audience != "https://custom-aud.example.com" {
+		t.Errorf("audience = %q, want https://custom-aud.example.com", gr.audience)
+	}
+
+	// Empty cfg.Audience falls back to opts.CloudRunAudience.
+	rFallback, err := buildResolver(context.Background(), ResolverEntry{
+		Type: "google_oidc",
+	}, BuildOptions{CloudRunAudience: "https://fallback.run.app"})
+	if err != nil {
+		t.Fatalf("buildResolver fallback: %v", err)
+	}
+	if rFallback.(*GoogleOIDCResolver).audience != "https://fallback.run.app" {
+		t.Errorf("fallback audience = %q, want https://fallback.run.app", rFallback.(*GoogleOIDCResolver).audience)
+	}
 }
 
 func TestBuildResolverChain_MultipleResolvers(t *testing.T) {

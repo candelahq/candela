@@ -10,6 +10,7 @@ package otlpexporter
 import (
 	"encoding/hex"
 	"log/slog"
+	"strings"
 
 	"github.com/candelahq/candela/pkg/storage"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -24,7 +25,7 @@ const (
 
 // spansToResourceSpans groups Candela spans by (ProjectID, ServiceName)
 // and builds the OTLP ResourceSpans hierarchy.
-func spansToResourceSpans(spans []storage.Span) []*tracepb.ResourceSpans {
+func spansToResourceSpans(spans []storage.Span, includeContent bool) []*tracepb.ResourceSpans {
 	// Group spans by resource identity.
 	type resourceKey struct {
 		ProjectID   string
@@ -57,7 +58,7 @@ func spansToResourceSpans(spans []storage.Span) []*tracepb.ResourceSpans {
 		group := groups[k]
 		protoSpans := make([]*tracepb.Span, len(group))
 		for i, s := range group {
-			protoSpans[i] = convertSpan(s)
+			protoSpans[i] = convertSpan(s, includeContent)
 		}
 
 		result = append(result, &tracepb.ResourceSpans{
@@ -76,7 +77,7 @@ func spansToResourceSpans(spans []storage.Span) []*tracepb.ResourceSpans {
 }
 
 // convertSpan maps a storage.Span to an OTLP tracepb.Span.
-func convertSpan(s storage.Span) *tracepb.Span {
+func convertSpan(s storage.Span, includeContent bool) *tracepb.Span {
 	return &tracepb.Span{
 		TraceId:                hexToBytes(s.TraceID, 16),
 		SpanId:                 hexToBytes(s.SpanID, 8),
@@ -86,7 +87,7 @@ func convertSpan(s storage.Span) *tracepb.Span {
 		StartTimeUnixNano:      uint64(s.StartTime.UnixNano()),
 		EndTimeUnixNano:        uint64(s.EndTime.UnixNano()),
 		Status:                 mapStatus(s.Status, s.StatusMessage),
-		Attributes:             buildAttributes(s),
+		Attributes:             buildAttributes(s, includeContent),
 		DroppedAttributesCount: 0,
 	}
 }
@@ -108,13 +109,28 @@ func buildResource(projectID, serviceName, environment string) *resourcepb.Resou
 	return &resourcepb.Resource{Attributes: attrs}
 }
 
+var phiAttrKeys = map[string]bool{
+	"gen_ai.prompt":          true,
+	"gen_ai.completion":      true,
+	"gen_ai.input.messages":  true,
+	"gen_ai.output.messages": true,
+	"gen_ai.reasoning":       true,
+	"gen_ai.content":         true,
+	"input_content":          true,
+	"output_content":         true,
+	"reasoning_content":      true,
+}
+
 // buildAttributes creates OTLP attributes from a Candela span,
 // mapping GenAI fields to OTel GenAI semantic convention keys.
+//
+// When includeContent is false (the Zero-PHI default), prompt, completion, and
+// reasoning content attributes are never emitted.
 //
 // Numeric GenAI fields are always emitted when GenAI is non-nil
 // (zero is valid — e.g. Temperature=0.0 for deterministic, CostUSD=0.0 for free models).
 // Custom pass-through attributes that collide with explicit keys are skipped.
-func buildAttributes(s storage.Span) []*commonpb.KeyValue {
+func buildAttributes(s storage.Span, includeContent bool) []*commonpb.KeyValue {
 	var attrs []*commonpb.KeyValue
 	setKeys := make(map[string]bool)
 
@@ -138,11 +154,13 @@ func buildAttributes(s storage.Span) []*commonpb.KeyValue {
 		add(float64Attr("gen_ai.usage.cost", g.CostUSD))
 		add(float64Attr("gen_ai.request.temperature", g.Temperature))
 		add(int64Attr("gen_ai.request.max_tokens", g.MaxTokens))
-		if g.InputContent != "" {
-			add(stringAttr("gen_ai.prompt", g.InputContent))
-		}
-		if g.OutputContent != "" {
-			add(stringAttr("gen_ai.completion", g.OutputContent))
+		if includeContent {
+			if g.InputContent != "" {
+				add(stringAttr("gen_ai.prompt", g.InputContent))
+			}
+			if g.OutputContent != "" {
+				add(stringAttr("gen_ai.completion", g.OutputContent))
+			}
 		}
 	}
 
@@ -160,8 +178,12 @@ func buildAttributes(s storage.Span) []*commonpb.KeyValue {
 		add(stringAttr("candela.job_id", s.JobID))
 	}
 
-	// Pass-through custom attributes — skip keys already set above to avoid duplicates.
+	// Pass-through custom attributes — skip keys already set above to avoid duplicates
+	// and strip PHI content keys when includeContent is false.
 	for k, v := range s.Attributes {
+		if !includeContent && phiAttrKeys[strings.ToLower(k)] {
+			continue
+		}
 		if !setKeys[k] {
 			attrs = append(attrs, stringAttr(k, v))
 		}

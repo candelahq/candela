@@ -555,3 +555,157 @@ proxy:
 		}
 	}
 }
+
+func TestParseConfig_Phase3PostgresDorisBFF(t *testing.T) {
+	yamlData := `
+server:
+  port: 8181
+  admin_addr: ":9090"
+storage:
+  backend: tiered
+  postgres:
+    dsn: "postgres://user:pass@localhost:5432/candela"
+    max_conns: 8
+    retention_days: 7
+    user_cache_ttl: "20s"
+    include_content: false
+  doris:
+    fe_url: "http://doris-fe.local:8030"
+    reader_dsn: "candela@tcp(doris-fe.local:9030)/candela"
+    database: candela
+    table: llm_spans
+    username: writer
+    allowed_be_host_pattern: "*.doris.svc.cluster.local:8040"
+    flush_interval: "15s"
+    flush_rows: 5000
+    flush_bytes: 8388608
+    group_commit: async_mode
+    hot_window_days: 7
+catalog:
+  backend: postgres
+user_store:
+  backend: postgres
+project_store:
+  backend: postgres
+proxy:
+  include_content: false
+service_accounts:
+  strict_budget: true
+sinks:
+  otlp:
+    enabled: true
+    include_content: false
+auth:
+  auto_provision_users: true
+  default_user_daily_budget_usd: 25
+  admin_role_claim: "roles"
+  admin_role_value: "admin"
+  bff:
+    enabled: true
+    issuer: "https://idp.example.com"
+    client_id: "candela-bff"
+    client_key_file: "/etc/candela/client-key.json"
+    redirect_url: "https://candela.example.com/auth/callback"
+    post_logout_url: "https://candela.example.com/login"
+`
+	cfg, err := parseConfig([]byte(yamlData))
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.Server.AdminAddr != ":9090" {
+		t.Errorf("AdminAddr = %q, want :9090", cfg.Server.AdminAddr)
+	}
+	if cfg.Storage.Backend != "tiered" {
+		t.Errorf("Storage.Backend = %q, want tiered", cfg.Storage.Backend)
+	}
+	if cfg.Storage.Postgres.MaxConns != 8 || cfg.Storage.Postgres.RetentionDays != 7 {
+		t.Errorf("Postgres config mismatch: %+v", cfg.Storage.Postgres)
+	}
+	if cfg.Storage.Doris.FlushRows != 5000 || cfg.Storage.Doris.HotWindowDays != 7 {
+		t.Errorf("Doris config mismatch: %+v", cfg.Storage.Doris)
+	}
+	if cfg.Catalog.Backend != "postgres" || cfg.UserStore.Backend != "postgres" || cfg.ProjectStore.Backend != "postgres" {
+		t.Errorf("Postgres store backends not set: cat=%s user=%s proj=%s", cfg.Catalog.Backend, cfg.UserStore.Backend, cfg.ProjectStore.Backend)
+	}
+	if !cfg.ServiceAccounts.StrictBudget {
+		t.Error("expected ServiceAccounts.StrictBudget = true")
+	}
+	if cfg.Proxy.IncludeContent || cfg.Sinks.OTLP.IncludeContent {
+		t.Error("expected IncludeContent = false")
+	}
+	if !cfg.Auth.BFF.Enabled || cfg.Auth.BFF.ClientKeyFile != "/etc/candela/client-key.json" {
+		t.Errorf("BFF config mismatch: %+v", cfg.Auth.BFF)
+	}
+	if !cfg.Auth.AutoProvisionUsers || cfg.Auth.DefaultUserDailyBudgetUSD != 25 || cfg.Auth.AdminRoleValue != "admin" {
+		t.Errorf("Provision config mismatch: auto=%v budget=%v val=%s", cfg.Auth.AutoProvisionUsers, cfg.Auth.DefaultUserDailyBudgetUSD, cfg.Auth.AdminRoleValue)
+	}
+
+	if err := applyCLIFlags(cfg, []string{"--backend=postgres", "--admin-addr=127.0.0.1:9091"}); err != nil {
+		t.Fatalf("applyCLIFlags failed: %v", err)
+	}
+	if cfg.Storage.Backend != "postgres" || cfg.Server.AdminAddr != "127.0.0.1:9091" {
+		t.Errorf("applyCLIFlags did not override: backend=%q admin=%q", cfg.Storage.Backend, cfg.Server.AdminAddr)
+	}
+}
+
+func TestParseConfig_BFFEnvOverrides(t *testing.T) {
+	t.Setenv("CANDELA_ADMIN_ADDR", ":9191")
+	t.Setenv("CANDELA_STORAGE_BACKEND", "postgres")
+	t.Setenv("CANDELA_POSTGRES_DSN", "postgres://env-dsn")
+	t.Setenv("CANDELA_STRICT_SA_BUDGET", "true")
+	t.Setenv("CANDELA_AUTO_PROVISION_USERS", "true")
+	t.Setenv("OIDC_ISSUER", "https://oidc.example.com")
+	t.Setenv("OIDC_CLIENT_ID", "env-client")
+	t.Setenv("OIDC_REDIRECT_URL", "https://app.example.com/auth/callback")
+	t.Setenv("OIDC_POST_LOGOUT_URL", "https://app.example.com/login")
+	t.Setenv("OIDC_CLIENT_KEY_FILE", "/var/run/secrets/oidc.json")
+
+	cfg, err := parseConfig(nil)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.Server.AdminAddr != ":9191" || cfg.Storage.Backend != "postgres" || cfg.Storage.Postgres.DSN != "postgres://env-dsn" {
+		t.Errorf("env overrides mismatch: admin=%q backend=%q dsn=%q", cfg.Server.AdminAddr, cfg.Storage.Backend, cfg.Storage.Postgres.DSN)
+	}
+	if !cfg.ServiceAccounts.StrictBudget || !cfg.Auth.AutoProvisionUsers {
+		t.Errorf("bool env overrides mismatch: strict=%v autoprovision=%v", cfg.ServiceAccounts.StrictBudget, cfg.Auth.AutoProvisionUsers)
+	}
+	if cfg.Auth.BFF.Issuer != "https://oidc.example.com" || cfg.Auth.BFF.ClientID != "env-client" || cfg.Auth.BFF.ClientKeyFile != "/var/run/secrets/oidc.json" {
+		t.Errorf("OIDC env overrides mismatch: %+v", cfg.Auth.BFF)
+	}
+}
+
+func TestAdminMuxAndCORSCredentials(t *testing.T) {
+	promStub := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("candela_test_metric 1\n"))
+	})
+	adminMux := newAdminMux(promStub, newHealthzHandler(), newReadyzHandler(nil, nil, nil))
+
+	for _, tc := range []struct {
+		path       string
+		wantStatus int
+		wantBody   string
+	}{
+		{"/metrics", http.StatusOK, "candela_test_metric 1"},
+		{"/healthz", http.StatusOK, `"status": "ok"`},
+		{"/readyz", http.StatusOK, `"status": "ready"`},
+	} {
+		rec := httptest.NewRecorder()
+		adminMux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.wantStatus || !strings.Contains(rec.Body.String(), tc.wantBody) {
+			t.Errorf("%s -> %d %q, want %d containing %q", tc.path, rec.Code, rec.Body.String(), tc.wantStatus, tc.wantBody)
+		}
+	}
+
+	h := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), []string{"https://ui.example.com"})
+	req := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	req.Header.Set("Origin", "https://ui.example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("Access-Control-Allow-Credentials = %q, want true", got)
+	}
+}

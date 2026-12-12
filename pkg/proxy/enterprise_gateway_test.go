@@ -32,7 +32,8 @@ func newEnterpriseGatewayTestProxy(t *testing.T, upstreamURL string) (*Proxy, *m
 				},
 			},
 		},
-		ProjectID: "test-proj",
+		ProjectID:      "test-proj",
+		IncludeContent: true,
 	}, submitter, calc)
 	if err != nil {
 		t.Fatalf("proxy.New failed: %v", err)

@@ -69,7 +69,7 @@ func TestBuildAttributes_AllGenAIFields(t *testing.T) {
 		UserID: "user-123",
 	}
 
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 	attrMap := attrListToMap(attrs)
 
 	tests := []struct {
@@ -84,9 +84,24 @@ func TestBuildAttributes_AllGenAIFields(t *testing.T) {
 		{"gen_ai.usage.cost", "double"},
 		{"gen_ai.request.temperature", "double"},
 		{"gen_ai.request.max_tokens", "int"},
-		{"gen_ai.prompt", "string"},
-		{"gen_ai.completion", "string"},
 		{"enduser.id", "string"},
+	}
+
+	// Zero-PHI default: prompt & completion must NOT be exported when includeContent=false.
+	if _, ok := attrMap["gen_ai.prompt"]; ok {
+		t.Error("gen_ai.prompt must be omitted when includeContent=false")
+	}
+	if _, ok := attrMap["gen_ai.completion"]; ok {
+		t.Error("gen_ai.completion must be omitted when includeContent=false")
+	}
+
+	// Opt-in content export when includeContent=true.
+	withContentMap := attrListToMap(buildAttributes(s, true))
+	if _, ok := withContentMap["gen_ai.prompt"]; !ok {
+		t.Error("expected gen_ai.prompt when includeContent=true")
+	}
+	if _, ok := withContentMap["gen_ai.completion"]; !ok {
+		t.Error("expected gen_ai.completion when includeContent=true")
 	}
 
 	for _, tt := range tests {
@@ -115,7 +130,7 @@ func TestBuildAttributes_AllGenAIFields(t *testing.T) {
 
 func TestBuildAttributes_NilGenAI(t *testing.T) {
 	s := storage.Span{GenAI: nil}
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 
 	for _, a := range attrs {
 		if len(a.Key) >= 6 && a.Key[:6] == "gen_ai" {
@@ -131,7 +146,7 @@ func TestBuildAttributes_PassThrough(t *testing.T) {
 			"http.request_id": "req-abc",
 		},
 	}
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 	attrMap := attrListToMap(attrs)
 
 	if _, ok := attrMap["proxy.upstream"]; !ok {
@@ -144,7 +159,7 @@ func TestBuildAttributes_PassThrough(t *testing.T) {
 
 func TestBuildAttributes_UserID_Empty(t *testing.T) {
 	s := storage.Span{UserID: ""}
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 	attrMap := attrListToMap(attrs)
 
 	if _, ok := attrMap["enduser.id"]; ok {
@@ -227,7 +242,7 @@ func TestConvertSpan_FullRoundTrip(t *testing.T) {
 		Attributes: map[string]string{"http.status": "200"},
 	}
 
-	proto := convertSpan(s)
+	proto := convertSpan(s, false)
 
 	if proto.Name != "openai.chat" {
 		t.Errorf("Name = %q, want %q", proto.Name, "openai.chat")
@@ -265,7 +280,7 @@ func TestSpansToResourceSpans_Grouping(t *testing.T) {
 		{SpanID: "cccc", TraceID: "cccc", ProjectID: "proj-1", ServiceName: "svc-a", StartTime: now, EndTime: now, Name: "span-c"},
 	}
 
-	rs := spansToResourceSpans(spans)
+	rs := spansToResourceSpans(spans, false)
 
 	if len(rs) != 2 {
 		t.Fatalf("got %d ResourceSpans, want 2 (grouped by ProjectID+ServiceName)", len(rs))
@@ -287,7 +302,7 @@ func TestSpansToResourceSpans_DefaultServiceName(t *testing.T) {
 		{SpanID: "aaaa", TraceID: "aaaa", ProjectID: "proj-1", ServiceName: "", StartTime: now, EndTime: now, Name: "span-a"},
 	}
 
-	rs := spansToResourceSpans(spans)
+	rs := spansToResourceSpans(spans, false)
 
 	resAttrs := rs[0].Resource.Attributes
 	found := false
@@ -317,7 +332,7 @@ func TestBuildAttributes_ZeroValuesEmitted(t *testing.T) {
 		},
 	}
 
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 	attrMap := attrListToMap(attrs)
 
 	for _, key := range []string{
@@ -344,7 +359,7 @@ func TestBuildAttributes_DuplicateKeyPrevention(t *testing.T) {
 		},
 	}
 
-	attrs := buildAttributes(s)
+	attrs := buildAttributes(s, false)
 
 	// Count occurrences of gen_ai.system — should be exactly 1.
 	count := 0

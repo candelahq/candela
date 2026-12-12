@@ -728,3 +728,48 @@ type BudgetAlert = billing.BudgetAlert
 
 // Notifier is a type alias for billing.Notifier.
 type Notifier = billing.Notifier
+
+// --- Server-side BFF Sessions ---
+
+// Session represents an opaque server-side BFF authentication session.
+// Only the cryptographic hash (SHA-256 hex) of the session cookie is stored.
+type Session struct {
+	IDHash    string    `json:"-"`
+	UserID    string    `json:"user_id"`
+	Email     string    `json:"email"`
+	Role      string    `json:"role"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SessionStore manages opaque server-side BFF sessions.
+type SessionStore interface {
+	CreateSession(ctx context.Context, sess *Session) error
+	GetSession(ctx context.Context, idHash string) (*Session, error)
+	DeleteSession(ctx context.Context, idHash string) error
+	DeleteExpiredSessions(ctx context.Context) (int64, error)
+}
+
+// --- Durable Spend Outbox ---
+
+// SpendRecord represents a single failed spend deduction waiting for retry.
+type SpendRecord struct {
+	ID           string
+	UserID       string
+	TaskID       string // optional: from X-Candela-Job-Id header
+	CostUSD      float64
+	Tokens       int64
+	AttemptCount int
+	CreatedAt    time.Time
+}
+
+// SpendOutbox defines the durable queue contract for retrying failed DeductSpend calls.
+type SpendOutbox interface {
+	Enqueue(ctx context.Context, rec SpendRecord) error
+	Peek(ctx context.Context, limit int) ([]SpendRecord, error)
+	Delete(ctx context.Context, ids []string) error
+	IncrementAttempt(ctx context.Context, ids []string) error
+	RetryLater(ctx context.Context, id string, currentAttempt int) error
+	Pending(ctx context.Context) (int64, error)
+	Close() error
+}

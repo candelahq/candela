@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useReducer } from "react";
 import { API_BASE_URL } from "@/lib/constants";
-import { firebaseAuth } from "@/lib/firebase";
+import { useAuth } from "@/components/AuthProvider";
 
 export interface ForecastData {
   burnRatePerHour: number;
@@ -43,12 +43,11 @@ function reducer(state: State, action: Action): State {
 }
 
 /**
- * Fetches budget forecast data from the REST API.
- *
- * The forecast endpoint requires a userID. We extract it from the
- * Firebase auth user's UID (which matches the server's auth.FromContext).
+ * Fetches budget forecast data from the REST API using BFF session cookies.
  */
 export function useForecast() {
+  const { user, loading: authLoading } = useAuth();
+  const userId = user?.id ?? "";
   const [state, dispatch] = useReducer(reducer, {
     data: null,
     loading: true,
@@ -57,22 +56,22 @@ export function useForecast() {
   });
 
   useEffect(() => {
+    if (authLoading) return;
+
     const controller = new AbortController();
     dispatch({ type: "fetch" });
 
     (async () => {
       try {
-        const user = firebaseAuth?.currentUser;
-        if (!user) {
+        if (!userId) {
           dispatch({ type: "error", message: "Not authenticated" });
           return;
         }
 
-        const token = await user.getIdToken();
-        const url = `${API_BASE_URL}/api/v1/users/${user.uid}/budget-forecast`;
+        const url = `${API_BASE_URL}/api/v1/users/${encodeURIComponent(userId)}/budget-forecast`;
         const res = await fetch(url, {
           signal: controller.signal,
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
         });
 
         if (!res.ok) {
@@ -102,7 +101,7 @@ export function useForecast() {
     })();
 
     return () => controller.abort();
-  }, [state.fetchCount]);
+  }, [authLoading, userId, state.fetchCount]);
 
   // Auto-refresh every 5 minutes (forecast data is cached server-side for 5 min).
   useEffect(() => {

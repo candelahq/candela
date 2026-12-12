@@ -163,12 +163,12 @@ func (rl *warnRateLimiter) shouldWarn(key string, now time.Time) bool {
 	return true
 }
 
-func logInvalid(source, headerName, msg, value string) {
+func logInvalid(source, headerName, msg, _ string) {
 	key := source + ":" + headerName
 	if defaultLimiter.shouldWarn(key, time.Now()) {
-		slog.Warn(msg, "value", value, "source", source)
+		slog.Warn(msg, "header", headerName, "source", source)
 	} else {
-		slog.Debug(msg+" (rate-limited)", "value", value, "source", source)
+		slog.Debug(msg+" (rate-limited)", "header", headerName, "source", source)
 	}
 }
 

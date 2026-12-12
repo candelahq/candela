@@ -4,14 +4,14 @@ import { useAuth } from "@/components/AuthProvider";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";
 
-/** Redirects unauthenticated users to /login. Bypasses when Firebase is not configured. */
+/** Redirects unauthenticated users to /login. Bypasses when BFF auth is not configured. */
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { user, loading, configured } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
 
   useEffect(() => {
-    // Skip redirect when Firebase isn't configured (local dev without env vars).
+    // Skip redirect when BFF auth isn't configured (local dev mode).
     if (!configured) return;
     if (!loading && !user && pathname !== "/login") {
       router.replace("/login");
@@ -26,7 +26,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
     );
   }
 
-  // Firebase not configured — render everything without auth (dev mode).
+  // BFF auth not configured — render everything without auth (dev mode).
   if (!configured) {
     return <>{children}</>;
   }

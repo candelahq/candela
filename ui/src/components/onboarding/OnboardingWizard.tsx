@@ -67,6 +67,13 @@ interface OnboardingWizardProps {
   onClose?: () => void;
 }
 
+// In-memory onboarding completion state (Zero Browser Storage ADR-0003).
+let onboardingCompletedInSession = false;
+
+export function resetOnboardingStateForTest() {
+  onboardingCompletedInSession = false;
+}
+
 export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) {
   const { user, configured, signIn } = useAuth();
   const [isOpen, setIsOpen] = useReducer((_: boolean, open: boolean) => open, Boolean(forceOpen));
@@ -88,12 +95,8 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
     ) {
       return;
     }
-    try {
-      if (localStorage.getItem(ONBOARDING_COMPLETED_KEY) !== "true") {
-        setIsOpen(true);
-      }
-    } catch {
-      // localStorage may be unavailable
+    if (!onboardingCompletedInSession) {
+      setIsOpen(true);
     }
   }, [forceOpen]);
 
@@ -116,12 +119,8 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
   }, []);
 
   const handleClose = useCallback((markCompleted = false) => {
-    if (markCompleted && typeof window !== "undefined") {
-      try {
-        localStorage.setItem(ONBOARDING_COMPLETED_KEY, "true");
-      } catch (e) {
-        console.warn("Failed to persist onboarding state", e);
-      }
+    if (markCompleted) {
+      onboardingCompletedInSession = true;
     }
     setIsOpen(false);
     onClose?.();
@@ -284,7 +283,7 @@ export function OnboardingWizard({ forceOpen, onClose }: OnboardingWizardProps) 
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 4 }}>
                       Authenticated Account:
                     </div>
-                    <code style={{ fontSize: 13, color: "var(--accent)" }}>{user.email || user.uid}</code>
+                    <code style={{ fontSize: 13, color: "var(--accent)" }}>{user.email || user.id}</code>
                     <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 8 }}>
                       Your traces and budgets are automatically attributed to this identity.
                     </p>

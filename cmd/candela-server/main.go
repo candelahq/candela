@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +29,7 @@ import (
 	"cloud.google.com/go/compute/metadata"
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"gopkg.in/yaml.v3"
@@ -50,11 +52,14 @@ import (
 	"github.com/candelahq/candela/pkg/proxy/spendoutbox"
 	"github.com/candelahq/candela/pkg/storage"
 	bqstore "github.com/candelahq/candela/pkg/storage/bigquery"
+	dorisstore "github.com/candelahq/candela/pkg/storage/doris"
 	duckdbstore "github.com/candelahq/candela/pkg/storage/duckdb"
 	firestorestore "github.com/candelahq/candela/pkg/storage/firestoredb"
 	otlpexporter "github.com/candelahq/candela/pkg/storage/otlpexporter"
+	pgstore "github.com/candelahq/candela/pkg/storage/postgres"
 	"github.com/candelahq/candela/pkg/storage/projectdb"
 	sqlitestore "github.com/candelahq/candela/pkg/storage/sqlite"
+	tieredstore "github.com/candelahq/candela/pkg/storage/tiered"
 	"github.com/candelahq/candela/pkg/taskbudgets"
 	"github.com/candelahq/candela/pkg/taskspend"
 )
@@ -75,8 +80,9 @@ type Config struct {
 	CustomProviders   []ProviderConfig `yaml:"custom_providers"`
 	DisabledProviders []string         `yaml:"disabled_providers"`
 	Server            struct {
-		Host string `yaml:"host"`
-		Port int    `yaml:"port"`
+		Host      string `yaml:"host"`
+		Port      int    `yaml:"port"`
+		AdminAddr string `yaml:"admin_addr"`
 	} `yaml:"server"`
 	Storage struct {
 		Backend string `yaml:"backend"`
@@ -93,6 +99,8 @@ type Config struct {
 			Table     string `yaml:"table"`
 			Location  string `yaml:"location"`
 		} `yaml:"bigquery"`
+		Postgres PostgresConfig `yaml:"postgres"`
+		Doris    DorisConfig    `yaml:"doris"`
 	} `yaml:"storage"`
 	Proxy struct {
 		Enabled             bool                     `yaml:"enabled"`
@@ -105,6 +113,7 @@ type Config struct {
 		MaxIdleConnsPerHost int                      `yaml:"max_idle_conns_per_host"` // Idle connections per upstream host
 		MaxConnsPerHost     int                      `yaml:"max_conns_per_host"`      // Hard cap per upstream host
 		MaxContentLen       int                      `yaml:"max_content_len"`         // Max body/content len in bytes (#708)
+		IncludeContent      bool                     `yaml:"include_content"`         // Zero-PHI default: false omits prompt/completion/reasoning content
 		MaxRequestBodyBytes int64                    `yaml:"max_request_body_bytes"`  // Max incoming request body size in bytes (default: 32 MiB)
 		PassthroughHeaders  []string                 `yaml:"passthrough_headers"`     // Extra header names forwarded upstream
 		LMStudio            struct {
@@ -131,6 +140,11 @@ type Config struct {
 		AllowedServiceAccounts           []string             `yaml:"allowed_service_accounts"`             // SAs allowed to proxy — deny all if empty
 		TaskBudgetAllowedServiceAccounts []string             `yaml:"task_budget_allowed_service_accounts"` // SAs allowed to create/delete task budgets — deny all if empty
 		Resolvers                        []auth.ResolverEntry `yaml:"resolvers"`                            // Config-driven resolver chain (#764)
+		BFF                              auth.BFFConfig       `yaml:"bff"`                                  // Generic OIDC Backend-for-Frontend session auth
+		AutoProvisionUsers               bool                 `yaml:"auto_provision_users"`                 // Auto-create human OIDC users on first request
+		DefaultUserDailyBudgetUSD        float64              `yaml:"default_user_daily_budget_usd"`        // Default daily budget for auto-provisioned human users
+		AdminRoleClaim                   string               `yaml:"admin_role_claim"`                     // JWT/ID-token claim carrying admin role
+		AdminRoleValue                   string               `yaml:"admin_role_value"`                     // Claim value granting admin role
 	} `yaml:"auth"`
 	Firestore struct {
 		Enabled    bool   `yaml:"enabled"`
@@ -138,26 +152,32 @@ type Config struct {
 		DatabaseID string `yaml:"database_id"` // e.g. "candela" or "(default)"
 	} `yaml:"firestore"`
 	UserStore struct {
-		Backend string `yaml:"backend"` // "firestore", "sqlite", "none" (default: "sqlite" when not firestore)
+		Backend string `yaml:"backend"` // "firestore", "postgres", "sqlite", "none"
 		Path    string `yaml:"path"`    // SQLite path (default: "candela-users.db")
 	} `yaml:"user_store"`
+	ProjectStore struct {
+		Backend string `yaml:"backend"` // "sqlite" (default) or "postgres"
+		Path    string `yaml:"path"`    // SQLite path (default: "candela-projects.db")
+	} `yaml:"project_store"`
 	Pricing costcalc.PricingConfig `yaml:"pricing"`
 	Users   struct {
 		DefaultDailyBudgetUSD float64 `yaml:"default_daily_budget_usd"` // auto-assigned to new users (0 = no default)
 	} `yaml:"users"`
 	ServiceAccounts struct {
 		DefaultDailyBudgetUSD float64 `yaml:"default_daily_budget_usd"` // auto-assigned to SAs without a budget (default: 10.0)
+		StrictBudget          bool    `yaml:"strict_budget"`            // Fail closed with 503 if SA budget auto-provisioning fails
 	} `yaml:"service_accounts"`
 	Sinks struct {
 		OTLP struct {
-			Enabled     bool              `yaml:"enabled"`
-			Required    bool              `yaml:"required"`    // if true, fail startup on init error
-			Endpoint    string            `yaml:"endpoint"`    // e.g. "http://localhost:4318"
-			Protocol    string            `yaml:"protocol"`    // "http" (default) or "grpc"
-			Headers     map[string]string `yaml:"headers"`     // optional auth headers
-			Insecure    bool              `yaml:"insecure"`    // skip TLS verification
-			Compression string            `yaml:"compression"` // "gzip" (default) or "none"
-			TimeoutSec  int               `yaml:"timeout_sec"` // per-export timeout (default: 30)
+			Enabled        bool              `yaml:"enabled"`
+			Required       bool              `yaml:"required"`        // if true, fail startup on init error
+			Endpoint       string            `yaml:"endpoint"`        // e.g. "http://localhost:4318"
+			Protocol       string            `yaml:"protocol"`        // "http" (default) or "grpc"
+			Headers        map[string]string `yaml:"headers"`         // optional auth headers
+			Insecure       bool              `yaml:"insecure"`        // skip TLS verification
+			Compression    string            `yaml:"compression"`     // "gzip" (default) or "none"
+			TimeoutSec     int               `yaml:"timeout_sec"`     // per-export timeout (default: 30)
+			IncludeContent bool              `yaml:"include_content"` // Zero-PHI default: false omits prompt/completion attributes
 		} `yaml:"otlp"`
 	} `yaml:"sinks"`
 	Budget struct {
@@ -175,8 +195,46 @@ type Config struct {
 
 // CatalogConfig holds model catalog configuration.
 type CatalogConfig struct {
-	Backend   string                 `yaml:"backend"` // "config" (default), "firestore"
+	Backend   string                 `yaml:"backend"` // "config" (default), "firestore", "postgres"
 	Firestore FirestoreCatalogConfig `yaml:"firestore"`
+	Postgres  PostgresCatalogConfig  `yaml:"postgres"`
+}
+
+// PostgresCatalogConfig holds Postgres-specific catalog settings.
+type PostgresCatalogConfig struct {
+	DSN string `yaml:"dsn"` // Optional; falls back to storage.postgres.dsn / CANDELA_POSTGRES_DSN
+}
+
+// PostgresConfig holds PostgreSQL storage and pool configuration.
+type PostgresConfig struct {
+	DSN               string `yaml:"dsn"`
+	MaxConns          int32  `yaml:"max_conns"`
+	MinConns          int32  `yaml:"min_conns"`
+	RetentionDays     int    `yaml:"retention_days"`
+	UserCacheTTL      string `yaml:"user_cache_ttl"`
+	IncludeContent    bool   `yaml:"include_content"`
+	DisablePartitions bool   `yaml:"disable_partitions"`
+}
+
+// DorisConfig holds Apache Doris Stream Load + MySQL reader + backfill settings.
+type DorisConfig struct {
+	FEURL                string `yaml:"fe_url"`
+	ReaderDSN            string `yaml:"reader_dsn"`
+	Database             string `yaml:"database"`
+	Table                string `yaml:"table"`
+	Username             string `yaml:"username"`
+	Password             string `yaml:"password"`
+	AllowedBEHostPattern string `yaml:"allowed_be_host_pattern"`
+	FlushInterval        string `yaml:"flush_interval"`
+	FlushRows            int    `yaml:"flush_rows"`
+	FlushBytes           int    `yaml:"flush_bytes"`
+	GroupCommit          string `yaml:"group_commit"`
+	RequestTimeout       string `yaml:"request_timeout"`
+	MaxOpenConns         int    `yaml:"max_open_conns"`
+	MaxIdleConns         int    `yaml:"max_idle_conns"`
+	BackfillInterval     string `yaml:"backfill_interval"`
+	BackfillBatchSize    int    `yaml:"backfill_batch_size"`
+	HotWindowDays        int    `yaml:"hot_window_days"`
 }
 
 // FirestoreCatalogConfig holds Firestore-specific catalog settings.
@@ -250,6 +308,27 @@ func resolveAnthropicCatalogModel(
 	return entry.ProviderModelID, entryRegion
 }
 
+// clampStrictResidency enforces strict_residency on a resolved provider region/endpoint
+// when the configured base Vertex AI region is not "global".
+func clampStrictResidency(providerName, baseRegion, provRegion, provEndpoint string, strict bool) (string, string) {
+	if !strict || strings.EqualFold(baseRegion, "global") {
+		return provRegion, provEndpoint
+	}
+	if strings.EqualFold(provRegion, "global") {
+		slog.Warn("strict_residency: clamping provider region override from global to configured region",
+			"provider", providerName, "clamped_to", baseRegion)
+		provRegion = baseRegion
+	}
+	if provEndpoint != "" {
+		if u, err := url.Parse(provEndpoint); err == nil && strings.EqualFold(u.Hostname(), "aiplatform.googleapis.com") {
+			slog.Warn("strict_residency: ignoring global endpoint override",
+				"provider", providerName, "clamped_to", baseRegion)
+			provEndpoint = ""
+		}
+	}
+	return provRegion, provEndpoint
+}
+
 // configureGeminiProviders configures "gemini-oai", "google", and "gemini-vertex"
 // providers to route through Vertex AI using vertexCfg.Region (or provider_overrides)
 // and ADC tokens.
@@ -269,20 +348,7 @@ func configureGeminiProviders(allProviders []proxy.Provider, vertexCfg VertexAIC
 		}
 
 		provRegion, provEndpoint := getProviderOverride(vertexCfg.ProviderOverrides, p.Name, baseRegion)
-		if vertexCfg.StrictResidency && !strings.EqualFold(baseRegion, "global") {
-			if strings.EqualFold(provRegion, "global") {
-				slog.Warn("strict_residency: clamping provider region override from global to configured region",
-					"provider", p.Name, "clamped_to", baseRegion)
-				provRegion = baseRegion
-			}
-			if provEndpoint != "" {
-				if u, err := url.Parse(provEndpoint); err == nil && strings.EqualFold(u.Hostname(), "aiplatform.googleapis.com") {
-					slog.Warn("strict_residency: ignoring global endpoint override",
-						"provider", p.Name, "clamped_to", baseRegion)
-					provEndpoint = ""
-				}
-			}
-		}
+		provRegion, provEndpoint = clampStrictResidency(p.Name, baseRegion, provRegion, provEndpoint, vertexCfg.StrictResidency)
 
 		if provEndpoint != "" {
 			allProviders[i].UpstreamURL = provEndpoint
@@ -309,6 +375,83 @@ func configureGeminiProviders(allProviders []proxy.Provider, vertexCfg VertexAIC
 		slog.Info("🔐 Gemini via Vertex AI configured",
 			"provider", p.Name,
 			"project", projectID,
+			"region", provRegion,
+			"endpoint_override", provEndpoint != "",
+			"adc", tokenSource != nil)
+	}
+}
+
+// configureMistralProvider routes Mistral through regional Vertex AI rawPredict
+// while honoring strict_residency when vertexCfg.Region != "global".
+func configureMistralProvider(allProviders []proxy.Provider, vertexCfg VertexAIConfig, tokenSource oauth2.TokenSource) {
+	if vertexCfg.ProjectID == "" {
+		return
+	}
+	baseRegion := vertexCfg.Region
+	if baseRegion == "" {
+		baseRegion = "us-central1"
+	}
+	mistralRegion, mistralEndpoint := getProviderOverride(vertexCfg.ProviderOverrides, "mistral", "us-central1")
+	mistralRegion, mistralEndpoint = clampStrictResidency("mistral", baseRegion, mistralRegion, mistralEndpoint, vertexCfg.StrictResidency)
+
+	for i, p := range allProviders {
+		if p.Name != "mistral" {
+			continue
+		}
+		if mistralEndpoint != "" {
+			allProviders[i].UpstreamURL = mistralEndpoint
+		} else {
+			allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL(mistralRegion)
+		}
+		allProviders[i].PathRewriter = &proxy.VertexAIMaaSPathRewriter{
+			ProjectID: vertexCfg.ProjectID,
+			Region:    mistralRegion,
+			Publisher: "mistralai",
+		}
+		if tokenSource != nil {
+			allProviders[i].TokenSource = tokenSource
+		}
+		slog.Info("🔐 Mistral via Vertex AI configured",
+			"provider", p.Name,
+			"project", vertexCfg.ProjectID,
+			"region", mistralRegion,
+			"endpoint_override", mistralEndpoint != "",
+			"adc", tokenSource != nil)
+	}
+}
+
+// configureMaaSProviders routes Vertex AI MaaS providers (DeepSeek, Qwen, Z.AI, Meta, xAI)
+// through regional OpenAI-compatible Vertex endpoints while honoring strict_residency.
+func configureMaaSProviders(allProviders []proxy.Provider, vertexCfg VertexAIConfig, tokenSource oauth2.TokenSource) {
+	if vertexCfg.ProjectID == "" {
+		return
+	}
+	baseRegion := vertexCfg.Region
+	if baseRegion == "" {
+		baseRegion = "us-central1"
+	}
+	for i, p := range allProviders {
+		defaultRegion, isMaaS := maaSProviderRegion[p.Name]
+		if !isMaaS {
+			continue
+		}
+		provRegion, provEndpoint := getProviderOverride(vertexCfg.ProviderOverrides, p.Name, defaultRegion)
+		provRegion, provEndpoint = clampStrictResidency(p.Name, baseRegion, provRegion, provEndpoint, vertexCfg.StrictResidency)
+		if provEndpoint != "" {
+			allProviders[i].UpstreamURL = provEndpoint
+		} else {
+			allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL(provRegion)
+		}
+		allProviders[i].PathRewriter = &proxy.VertexAIGeminiOAIPathRewriter{
+			ProjectID: vertexCfg.ProjectID,
+			Region:    provRegion,
+		}
+		if tokenSource != nil {
+			allProviders[i].TokenSource = tokenSource
+		}
+		slog.Info("🔐 "+p.Name+" via Vertex AI configured",
+			"provider", p.Name,
+			"project", vertexCfg.ProjectID,
 			"region", provRegion,
 			"endpoint_override", provEndpoint != "",
 			"adc", tokenSource != nil)
@@ -380,6 +523,10 @@ func main() {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
+	if err := applyCLIFlags(cfg, os.Args[1:]); err != nil {
+		slog.Error("invalid CLI flags", "error", err)
+		os.Exit(1)
+	}
 	logEffectiveConfig(cfg)
 	// Check for deprecated config fields and warn the operator.
 	if v := cfg.Proxy.VertexAI; v.DeprecatedCachingMode != "" || v.DeprecatedCacheTTL != "" || v.DeprecatedPromptCaching != nil {
@@ -412,6 +559,7 @@ func main() {
 	// Initialize storage backend with exponential backoff (#707).
 	// Transient failures (e.g. BQ cold start, network blip) should not
 	// crash the process — retry up to 3 times (delays: 1s, 2s) before giving up.
+	var pgStore *pgstore.Store
 	var reader storage.SpanReader
 	var writers []storage.SpanWriter
 	var closeFn func()
@@ -420,7 +568,7 @@ func main() {
 		backoff := 1 * time.Second
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			var err error
-			reader, writers, closeFn, err = initStorage(cfg)
+			pgStore, reader, writers, closeFn, err = initStorageWithPG(cfg)
 			if err == nil {
 				break
 			}
@@ -429,6 +577,7 @@ func main() {
 				closeFn()
 				closeFn = nil
 			}
+			pgStore = nil
 			if attempt == maxAttempts {
 				slog.Error("failed to initialize storage after retries", "error", err, "attempts", maxAttempts)
 				os.Exit(1)
@@ -444,10 +593,10 @@ func main() {
 
 	// Initialize cost calculator.
 	// Config backend relies on embedded pricing from New(); database-backed
-	// catalogs (e.g. Firestore) load pricing at runtime so start empty.
+	// catalogs (Firestore, Postgres) load pricing at runtime so start empty.
 	var calc *costcalc.Calculator
 	switch cfg.Catalog.Backend {
-	case "firestore":
+	case "firestore", "postgres":
 		calc = costcalc.NewEmpty()
 	default: // "config", "", or unrecognized (caught later)
 		calc = costcalc.New()
@@ -488,6 +637,25 @@ func main() {
 		} else {
 			catalogStore = catalog.NewFirestoreStore(fsClient, collection)
 			catalogClosers = append(catalogClosers, func() { _ = fsClient.Close() })
+		}
+	case "postgres":
+		if pgStore != nil && (cfg.Catalog.Postgres.DSN == "" || cfg.Catalog.Postgres.DSN == cfg.Storage.Postgres.DSN) {
+			catalogStore = pgStore.CatalogStore()
+		} else {
+			dsn := cfg.Catalog.Postgres.DSN
+			if dsn == "" {
+				dsn = cfg.Storage.Postgres.DSN
+			}
+			catPG, err := openPostgresStore(context.Background(), dsn, cfg)
+			if err != nil {
+				slog.Error("failed to initialize Postgres client for catalog", "error", err)
+				slog.Warn("falling back to config-based catalog with embedded pricing")
+				calc.LoadDefaults()
+				catalogStore = catalog.NewConfigStore(nil)
+			} else {
+				catalogStore = catPG.CatalogStore()
+				catalogClosers = append(catalogClosers, func() { _ = catPG.Close() })
+			}
 		}
 	case "config", "":
 		catalogStore = catalog.NewConfigStore(nil) // uses Calculator's built-in defaults
@@ -532,44 +700,12 @@ func main() {
 
 	// Forward-declared variables populated later but captured by handler closures.
 	var userStore storage.UserStore
-
-	// Liveness probe: returns 200 if the process is alive.
-	// No external dependency checks — a failing DB should not cause restarts.
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintln(w, `{"status": "ok"}`)
-	})
-
-	// Readiness probe: checks that the server can serve traffic.
-	// Used by Cloud Run / Kubernetes for traffic routing decisions.
-	// Returns 503 during graceful shutdown so LBs drain before srv.Shutdown().
 	var shuttingDown atomic.Bool
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if shuttingDown.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintln(w, `{"status": "shutting_down"}`)
-			return
-		}
-		if err := reader.Ping(r.Context()); err != nil {
-			slog.Error("readyz: storage ping failed", "error", err)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintln(w, `{"status": "not_ready", "reason": "storage_unavailable"}`)
-			return
-		}
-		// Firestore health check: verify user store is reachable (#698).
-		if p, ok := userStore.(interface{ Ping(context.Context) error }); ok {
-			if err := p.Ping(r.Context()); err != nil {
-				slog.Error("readyz: firestore ping failed", "error", err)
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintln(w, `{"status": "not_ready", "reason": "firestore_unavailable"}`)
-				return
-			}
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintln(w, `{"status": "ready"}`)
-	})
+
+	healthzHandler := newHealthzHandler()
+	readyzHandler := newReadyzHandler(reader, func() storage.UserStore { return userStore }, &shuttingDown)
+	mux.Handle("/healthz", healthzHandler)
+	mux.Handle("/readyz", readyzHandler)
 
 	// Catalog health check: returns backend, model count, latency, writable flag.
 	// 503 when catalog is unhealthy (e.g. Firestore unavailable).
@@ -593,15 +729,23 @@ func main() {
 		_ = json.NewEncoder(w).Encode(status)
 	})
 
-	var spendOB *spendoutbox.Outbox
+	var spendOB storage.SpendOutbox
 	var llmProxy *proxy.Proxy
 
 	// Register ConnectRPC service handlers.
 
-	// Initialize UserStore (Firestore or SQLite).
+	// Initialize UserStore (Firestore, Postgres, or SQLite).
 	// Needed by trace/dashboard handlers for user-scoped access control,
 	// and by UserService for user management.
-	if cfg.Firestore.Enabled {
+	userBackend := cfg.UserStore.Backend
+	if env := os.Getenv("CANDELA_USER_BACKEND"); env != "" {
+		userBackend = env
+	}
+	if userBackend == "" && !cfg.Firestore.Enabled && pgStore != nil {
+		userBackend = "postgres"
+	}
+
+	if cfg.Firestore.Enabled || userBackend == "firestore" {
 		fStore, err := firestorestore.New(context.Background(),
 			cfg.Firestore.ProjectID, cfg.Firestore.DatabaseID)
 		if err != nil {
@@ -622,7 +766,32 @@ func main() {
 
 		defer func() { _ = fStore.Close() }()
 		userStore = fStore
-	} else if cfg.UserStore.Backend == "sqlite" || os.Getenv("CANDELA_USER_BACKEND") == "sqlite" {
+	} else if userBackend == "postgres" {
+		var uPG *pgstore.Store
+		if pgStore != nil {
+			uPG = pgStore
+		} else {
+			var err error
+			uPG, err = openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+			if err != nil {
+				slog.Error("failed to initialize Postgres user store", "error", err)
+				os.Exit(1)
+			}
+			pgStore = uPG
+			defer func() { _ = uPG.Close() }()
+		}
+		if cfg.Budget.Timezone != "" {
+			loc, err := time.LoadLocation(cfg.Budget.Timezone)
+			if err != nil {
+				slog.Error("invalid budget timezone", "timezone", cfg.Budget.Timezone, "error", err)
+				os.Exit(1)
+			}
+			uPG.SetBudgetLocation(loc)
+			slog.Info("budget timezone configured", "timezone", cfg.Budget.Timezone)
+		}
+		userStore = uPG
+		slog.Info("Postgres UserStore initialized")
+	} else if userBackend == "sqlite" {
 		userDbPath := cfg.UserStore.Path
 		if userDbPath == "" {
 			if cfg.Storage.SQLite.Path != "" {
@@ -681,13 +850,36 @@ func main() {
 		connecthandlers.NewDashboardHandler(reader, userStore))
 	mux.Handle(dashboardPath, dashboardH)
 
-	// Initialize project store (separate SQLite DB for relational metadata).
-	projectStore, err := projectdb.New("candela-projects.db")
-	if err != nil {
-		slog.Error("failed to initialize project store", "error", err)
+	// Initialize project store (Postgres when active, otherwise SQLite).
+	var projectStore storage.ProjectStore
+	projectBackend := cfg.ProjectStore.Backend
+	if projectBackend == "" && pgStore != nil {
+		projectBackend = "postgres"
+	}
+	switch projectBackend {
+	case "postgres":
+		if pgStore == nil {
+			slog.Error("project_store.backend=postgres requires storage.postgres.dsn")
+			os.Exit(1)
+		}
+		projectStore = pgStore
+		slog.Info("Postgres ProjectStore initialized")
+	case "", "sqlite":
+		projPath := cfg.ProjectStore.Path
+		if projPath == "" {
+			projPath = "candela-projects.db"
+		}
+		pStore, err := projectdb.New(projPath)
+		if err != nil {
+			slog.Error("failed to initialize project store", "error", err)
+			os.Exit(1)
+		}
+		defer func() { _ = pStore.Close() }()
+		projectStore = pStore
+	default:
+		slog.Error("unknown project_store backend", "backend", projectBackend)
 		os.Exit(1)
 	}
-	defer func() { _ = projectStore.Close() }()
 
 	// Build audit interceptor for services outside the Firestore block.
 	// If Firestore is disabled, auditInterceptor is nil-safe (not wired).
@@ -867,69 +1059,10 @@ func main() {
 			allProviders = filtered
 		}
 
-		// Configure Mistral — routes through regional Vertex AI rawPredict
-		// endpoint with publisher "mistralai". Same auth pattern as Anthropic.
-		// Default to us-central1 since Mistral is only available in limited regions.
+		// Configure Mistral and Vertex MaaS providers with strict_residency enforcement.
 		if cfg.Proxy.VertexAI.ProjectID != "" {
-			mistralRegion, mistralEndpoint := getProviderOverride(cfg.Proxy.VertexAI.ProviderOverrides, "mistral", "us-central1")
-			for i, p := range allProviders {
-				switch p.Name {
-				case "mistral":
-					if mistralEndpoint != "" {
-						allProviders[i].UpstreamURL = mistralEndpoint
-					} else {
-						allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL(mistralRegion)
-					}
-					allProviders[i].PathRewriter = &proxy.VertexAIMaaSPathRewriter{
-						ProjectID: cfg.Proxy.VertexAI.ProjectID,
-						Region:    mistralRegion,
-						Publisher: "mistralai",
-					}
-					if tokenSource != nil {
-						allProviders[i].TokenSource = tokenSource
-					}
-					slog.Info("🔐 Mistral via Vertex AI configured",
-						"provider", p.Name,
-						"project", cfg.Proxy.VertexAI.ProjectID,
-						"region", mistralRegion,
-						"endpoint_override", mistralEndpoint != "",
-						"adc", tokenSource != nil)
-				}
-			}
-		}
-
-		// Configure DeepSeek & Qwen — route through Vertex AI's
-		// OpenAI-compatible endpoint (same pattern as gemini-oai).
-		// DeepSeek R1 requires us-central1; V3.2 is global-only
-		// (override via provider_overrides if using V3.2).
-		// Qwen MaaS models (235B, Coder 480B) require us-south1.
-		// Supports per-provider region/endpoint overrides.
-		if geminiProjectID != "" {
-			for i, p := range allProviders {
-				defaultRegion, isMaaS := maaSProviderRegion[p.Name]
-				if !isMaaS {
-					continue
-				}
-				provRegion, provEndpoint := getProviderOverride(cfg.Proxy.VertexAI.ProviderOverrides, p.Name, defaultRegion)
-				if provEndpoint != "" {
-					allProviders[i].UpstreamURL = provEndpoint
-				} else {
-					allProviders[i].UpstreamURL = proxy.VertexAIUpstreamURL(provRegion)
-				}
-				allProviders[i].PathRewriter = &proxy.VertexAIGeminiOAIPathRewriter{
-					ProjectID: geminiProjectID,
-					Region:    provRegion,
-				}
-				if tokenSource != nil {
-					allProviders[i].TokenSource = tokenSource
-				}
-				slog.Info("🔐 "+p.Name+" via Vertex AI configured",
-					"provider", p.Name,
-					"project", geminiProjectID,
-					"region", provRegion,
-					"endpoint_override", provEndpoint != "",
-					"adc", tokenSource != nil)
-			}
+			configureMistralProvider(allProviders, cfg.Proxy.VertexAI, tokenSource)
+			configureMaaSProviders(allProviders, cfg.Proxy.VertexAI, tokenSource)
 		}
 
 		// Validate provider_overrides keys — warn on unknown providers.
@@ -962,6 +1095,10 @@ func main() {
 
 		if len(activeProviders) > 0 {
 			flexPayGoAllowlist := auth.NewServiceAccountAllowlist(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts)
+			proxyMetrics, pmErr := candelaotel.NewProxyMetrics(nil)
+			if pmErr != nil {
+				slog.Warn("failed to initialize proxy metrics", "error", pmErr)
+			}
 			llmProxy, err = proxy.New(proxy.Config{
 				Providers:           activeProviders,
 				ProjectID:           cfg.Proxy.ProjectID,
@@ -973,15 +1110,18 @@ func main() {
 				MaxIdleConnsPerHost: cfg.Proxy.MaxIdleConnsPerHost,
 				MaxConnsPerHost:     cfg.Proxy.MaxConnsPerHost,
 				MaxContentLen:       cfg.Proxy.MaxContentLen,
+				IncludeContent:      cfg.Proxy.IncludeContent,
+				StrictSABudget:      cfg.ServiceAccounts.StrictBudget,
 				MaxRequestBodyBytes: cfg.Proxy.MaxRequestBodyBytes,
 				PassthroughHeaders:  cfg.Proxy.PassthroughHeaders,
+				Metrics:             proxyMetrics,
 			}, proc, calc, proxy.WithFlexPayGoPolicy(flexPayGoAllowlist, cfg.Proxy.VertexAI.FlexPayGoAllowGlobal))
 			if err != nil {
 				slog.Error("invalid proxy configuration", "error", err)
 				os.Exit(1)
 			}
 
-			// Wire team-mode features if Firestore is available.
+			// Wire team-mode features if UserStore is available.
 			if userStore != nil {
 				llmProxy.SetUserStore(userStore)
 				channels := []storage.Notifier{&notify.LogNotifier{}}
@@ -997,43 +1137,50 @@ func main() {
 				}
 				llmProxy.SetBudgetChecker(notify.NewBudgetChecker(channels...))
 
-				// CRIT-3: Wire durable spend outbox for DeductSpend retries.
-				// Prefer $HOME/.candela/ for local dev; fall back to /etc/candela/
-				// in containers where the non-root user has no real home directory.
-				obDir := ""
-				if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
-					obDir = filepath.Join(home, ".candela")
+				// Wire durable spend outbox: prefer Postgres outbox when Postgres is active,
+				// otherwise use local SQLite outbox.
+				if pgStore != nil {
+					ob := pgStore.SpendOutbox()
+					spendOB = ob
+					llmProxy.SetSpendOutbox(ob)
+					spendWorker := spendoutbox.NewSpendSyncWorker(ob, userStore, 10*time.Second)
+					spendWorker.Start()
+					defer spendWorker.Stop()
+					slog.Info("💾 Postgres spend outbox + retry worker enabled")
 				} else {
-					obDir = "/etc/candela" // Created and chown'd in Dockerfile
-				}
-				obPath := filepath.Join(obDir, "spend-outbox.db")
-				obErr := os.MkdirAll(filepath.Dir(obPath), 0o700)
-				if obErr != nil && obDir != "/etc/candela" {
-					// $HOME/.candela/ not writable (common in non-root containers
-					// where $HOME is still /root) — fall back to /etc/candela/.
-					slog.Warn("failed to create spend outbox in home dir, falling back to /etc/candela",
-						"path", filepath.Dir(obPath), "error", obErr)
-					obDir = "/etc/candela"
-					obPath = filepath.Join(obDir, "spend-outbox.db")
-					obErr = os.MkdirAll(filepath.Dir(obPath), 0o700)
-				}
-				if obErr != nil {
-					slog.Warn("spend outbox disabled: failed to create directory", "path", filepath.Dir(obPath), "error", obErr)
-				} else {
-					ob, obErr := spendoutbox.New(obPath)
-					if obErr != nil {
-						slog.Warn("spend outbox unavailable — failed DeductSpend calls will not be retried",
-							"error", obErr)
+					obDir := ""
+					if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
+						obDir = filepath.Join(home, ".candela")
 					} else {
-						spendOB = ob
-						llmProxy.SetSpendOutbox(ob)
-						// Start background retry worker.
-						spendWorker := spendoutbox.NewSpendSyncWorker(ob, userStore, 10*time.Second)
-						spendWorker.Start()
-						// IMPORTANT: defer order is LIFO — close DB AFTER stopping worker.
-						defer func() { _ = ob.Close() }()
-						defer spendWorker.Stop()
-						slog.Info("💾 Spend outbox + retry worker enabled", "path", obPath)
+						obDir = "/etc/candela" // Created and chown'd in Dockerfile
+					}
+					obPath := filepath.Join(obDir, "spend-outbox.db")
+					obErr := os.MkdirAll(filepath.Dir(obPath), 0o700)
+					if obErr != nil && obDir != "/etc/candela" {
+						slog.Warn("failed to create spend outbox in home dir, falling back to /etc/candela",
+							"path", filepath.Dir(obPath), "error", obErr)
+						obDir = "/etc/candela"
+						obPath = filepath.Join(obDir, "spend-outbox.db")
+						obErr = os.MkdirAll(filepath.Dir(obPath), 0o700)
+					}
+					if obErr != nil {
+						slog.Warn("spend outbox disabled: failed to create directory", "path", filepath.Dir(obPath), "error", obErr)
+					} else {
+						ob, obErr := spendoutbox.New(obPath)
+						if obErr != nil {
+							slog.Warn("spend outbox unavailable — failed DeductSpend calls will not be retried",
+								"error", obErr)
+						} else {
+							spendOB = ob
+							llmProxy.SetSpendOutbox(ob)
+							// Start background retry worker.
+							spendWorker := spendoutbox.NewSpendSyncWorker(ob, userStore, 10*time.Second)
+							spendWorker.Start()
+							// IMPORTANT: defer order is LIFO — close DB AFTER stopping worker.
+							defer func() { _ = ob.Close() }()
+							defer spendWorker.Stop()
+							slog.Info("💾 Spend outbox + retry worker enabled", "path", obPath)
+						}
 					}
 				}
 
@@ -1188,11 +1335,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize Firebase Admin SDK for token verification.
-	// Only needed for legacy path (no resolvers configured) or when a
-	// "firebase" resolver is explicitly listed. OIDC-only deployments
-	// skip this entirely — no GCP ADC required.
-	needsFirebase := len(cfg.Auth.Resolvers) == 0 // legacy path always uses Firebase
+	// Initialize Firebase Admin SDK for token verification only when needed:
+	// legacy path (no resolvers and no BFF enabled) or explicit "firebase" resolver.
+	needsFirebase := len(cfg.Auth.Resolvers) == 0 && !cfg.Auth.BFF.Enabled
 	for _, r := range cfg.Auth.Resolvers {
 		if r.Type == "firebase" {
 			needsFirebase = true
@@ -1245,27 +1390,71 @@ func main() {
 		Processor: proc,
 	}))
 
-	var authedMux http.Handler
-	if len(cfg.Auth.Resolvers) > 0 {
-		// #764: Config-driven resolver chain — supports OIDC, Firebase, Google, etc.
-		chain, err := auth.BuildResolverChain(context.Background(), cfg.Auth.Resolvers, auth.BuildOptions{
-			FirebaseVerifier: tokenVerifier,
-			CloudRunAudience: cloudRunURL,
-			SAAllowlist:      saAllowlist,
-			DevMode:          devMode,
-		})
-		if err != nil {
-			slog.Error("FATAL: failed to build auth resolver chain", "error", err)
+	provisionCfg := auth.ProvisionConfig{
+		AutoProvisionUsers:        cfg.Auth.AutoProvisionUsers,
+		DefaultUserDailyBudgetUSD: cfg.Auth.DefaultUserDailyBudgetUSD,
+		AdminRoleClaim:            cfg.Auth.AdminRoleClaim,
+		AdminRoleValue:            cfg.Auth.AdminRoleValue,
+	}
+	if provisionCfg.DefaultUserDailyBudgetUSD == 0 && cfg.Users.DefaultDailyBudgetUSD > 0 {
+		provisionCfg.DefaultUserDailyBudgetUSD = cfg.Users.DefaultDailyBudgetUSD
+	}
+
+	var sessionStore storage.SessionStore
+	if pgStore != nil {
+		sessionStore = pgStore
+	}
+	if cfg.Auth.BFF.Enabled {
+		if len(cfg.Auth.BFF.AllowedOrigins) == 0 && len(cfg.CORS.AllowedOrigins) > 0 {
+			cfg.Auth.BFF.AllowedOrigins = cfg.CORS.AllowedOrigins
+		}
+		bffHandler, bffErr := auth.NewBFFHandler(context.Background(), cfg.Auth.BFF, provisionCfg, sessionStore, userStore)
+		if bffErr != nil {
+			slog.Error("FATAL: failed to initialize OIDC BFF handler", "error", bffErr)
 			os.Exit(1)
 		}
-		slog.Info("🔐 Config-driven resolver chain active", "resolver_count", len(cfg.Auth.Resolvers))
-		authedMux = auth.ChainAuthMiddleware(
-			mux,
-			chain,
-			userAuth,
-			saAllowlist,
-			devMode,
-		)
+		bffHandler.RegisterRoutes(mux)
+		slog.Info("🔐 OIDC BFF auth routes registered",
+			"issuer", cfg.Auth.BFF.Issuer,
+			"cookie_name", bffHandler.CookieName(),
+			"auto_provision", provisionCfg.AutoProvisionUsers)
+	} else {
+		mux.HandleFunc("/auth/me", auth.NewDisabledAuthMeHandler(devMode))
+	}
+
+	var authedMux http.Handler
+	if len(cfg.Auth.Resolvers) > 0 || cfg.Auth.BFF.Enabled || cfg.Auth.AutoProvisionUsers {
+		var chain *auth.ResolverChain
+		if len(cfg.Auth.Resolvers) > 0 {
+			var err error
+			chain, err = auth.BuildResolverChain(context.Background(), cfg.Auth.Resolvers, auth.BuildOptions{
+				FirebaseVerifier: tokenVerifier,
+				CloudRunAudience: cloudRunURL,
+				SAAllowlist:      saAllowlist,
+				DevMode:          devMode,
+			})
+			if err != nil {
+				slog.Error("FATAL: failed to build auth resolver chain", "error", err)
+				os.Exit(1)
+			}
+			slog.Info("🔐 Config-driven resolver chain active", "resolver_count", len(cfg.Auth.Resolvers))
+		}
+		allowedOrigins := cfg.Auth.BFF.AllowedOrigins
+		if len(allowedOrigins) == 0 {
+			allowedOrigins = cfg.CORS.AllowedOrigins
+		}
+		authedMux = auth.ChainAuthMiddlewareWithOptions(mux, auth.ChainMiddlewareOptions{
+			Chain:          chain,
+			UserAuth:       userAuth,
+			UserStore:      userStore,
+			SAAllowlist:    saAllowlist,
+			SessionStore:   sessionStore,
+			CookieName:     cfg.Auth.BFF.CookieName,
+			AllowedOrigins: allowedOrigins,
+			Provision:      provisionCfg,
+			BFFEnabled:     cfg.Auth.BFF.Enabled,
+			DevMode:        devMode,
+		})
 	} else {
 		// Legacy path: hardcoded Firebase → Google OIDC → Google OAuth chain.
 		authedMux = auth.FirebaseAuthMiddleware(
@@ -1312,7 +1501,23 @@ func main() {
 		spendCache.StartEvictor(ctx, 30*time.Second)
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+	var adminSrv *http.Server
+	if cfg.Server.AdminAddr != "" {
+		adminSrv = &http.Server{
+			Addr:              cfg.Server.AdminAddr,
+			Handler:           newAdminMux(promhttp.Handler(), healthzHandler, readyzHandler),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			slog.Info("📊 Candela admin/metrics server starting", "addr", cfg.Server.AdminAddr)
+			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+	}
+
 	go func() {
 		slog.Info("🕯️ Candela server starting", "addr", addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -1340,15 +1545,143 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("shutdown error", "error", err)
 	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			slog.Error("admin server shutdown error", "error", err)
+		}
+	}
 	slog.Info("server stopped")
 }
 
-// initStorage creates the storage backend and returns a reader (for queries)
-// and a slice of writers (for the processor fan-out). The closeFn handles cleanup.
-func initStorage(cfg *Config) (storage.SpanReader, []storage.SpanWriter, func(), error) {
+func newHealthzHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, `{"status": "ok"}`)
+	})
+}
+
+func newReadyzHandler(reader storage.SpanReader, getUserStore func() storage.UserStore, shuttingDown *atomic.Bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if shuttingDown != nil && shuttingDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintln(w, `{"status": "shutting_down"}`)
+			return
+		}
+		if reader != nil {
+			if err := reader.Ping(r.Context()); err != nil {
+				slog.Error("readyz: storage ping failed", "error", err)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintln(w, `{"status": "not_ready", "reason": "storage_unavailable"}`)
+				return
+			}
+		}
+		if getUserStore != nil {
+			if p, ok := getUserStore().(interface{ Ping(context.Context) error }); ok {
+				if err := p.Ping(r.Context()); err != nil {
+					slog.Error("readyz: user store ping failed", "error", err)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprintln(w, `{"status": "not_ready", "reason": "user_store_unavailable"}`)
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintln(w, `{"status": "ready"}`)
+	})
+}
+
+func newAdminMux(promHandler, healthz, readyz http.Handler) *http.ServeMux {
+	adminMux := http.NewServeMux()
+	adminMux.Handle("/metrics", promHandler)
+	adminMux.Handle("/healthz", healthz)
+	adminMux.Handle("/readyz", readyz)
+	return adminMux
+}
+
+func openPostgresStore(ctx context.Context, dsn string, cfg *Config) (*pgstore.Store, error) {
+	if dsn == "" {
+		dsn = cfg.Storage.Postgres.DSN
+	}
+	var cacheTTL time.Duration
+	if cfg.Storage.Postgres.UserCacheTTL != "" {
+		d, err := time.ParseDuration(cfg.Storage.Postgres.UserCacheTTL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid storage.postgres.user_cache_ttl: %w", err)
+		}
+		cacheTTL = d
+	}
+	return pgstore.New(ctx, pgstore.Config{
+		DSN:               dsn,
+		MaxConns:          cfg.Storage.Postgres.MaxConns,
+		MinConns:          cfg.Storage.Postgres.MinConns,
+		RetentionDays:     cfg.Storage.Postgres.RetentionDays,
+		UserCacheTTL:      cacheTTL,
+		IncludeContent:    cfg.Storage.Postgres.IncludeContent || cfg.Proxy.IncludeContent,
+		DisablePartitions: cfg.Storage.Postgres.DisablePartitions,
+	})
+}
+
+func parseOptionalDuration(raw, field string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	return d, nil
+}
+
+func newDorisWriterFromConfig(cfg DorisConfig) (*dorisstore.Writer, error) {
+	flushInterval, err := parseOptionalDuration(cfg.FlushInterval, "storage.doris.flush_interval")
+	if err != nil {
+		return nil, err
+	}
+	reqTimeout, err := parseOptionalDuration(cfg.RequestTimeout, "storage.doris.request_timeout")
+	if err != nil {
+		return nil, err
+	}
+	return dorisstore.NewWriter(dorisstore.WriterConfig{
+		FEURL:                cfg.FEURL,
+		Database:             cfg.Database,
+		Table:                cfg.Table,
+		Username:             cfg.Username,
+		Password:             cfg.Password,
+		AllowedBEHostPattern: cfg.AllowedBEHostPattern,
+		FlushInterval:        flushInterval,
+		FlushRows:            cfg.FlushRows,
+		FlushBytes:           cfg.FlushBytes,
+		GroupCommit:          cfg.GroupCommit,
+		RequestTimeout:       reqTimeout,
+	})
+}
+
+func newDorisReaderFromConfig(cfg DorisConfig) (*dorisstore.Reader, error) {
+	if cfg.ReaderDSN == "" {
+		return nil, nil
+	}
+	return dorisstore.NewReader(dorisstore.ReaderConfig{
+		DSN:          cfg.ReaderDSN,
+		Database:     cfg.Database,
+		Table:        cfg.Table,
+		MaxOpenConns: cfg.MaxOpenConns,
+		MaxIdleConns: cfg.MaxIdleConns,
+	})
+}
+
+func initStorageWithPG(cfg *Config) (*pgstore.Store, storage.SpanReader, []storage.SpanWriter, func(), error) {
+	var pgStore *pgstore.Store
 	var reader storage.SpanReader
 	var writers []storage.SpanWriter
 	var closers []func()
+
+	cleanupOnErr := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
 
 	switch cfg.Storage.Backend {
 	case "duckdb":
@@ -1356,7 +1689,7 @@ func initStorage(cfg *Config) (storage.SpanReader, []storage.SpanWriter, func(),
 			Path: cfg.Storage.DuckDB.Path,
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		reader = store
 		writers = append(writers, store)
@@ -1366,7 +1699,7 @@ func initStorage(cfg *Config) (storage.SpanReader, []storage.SpanWriter, func(),
 			Path: cfg.Storage.SQLite.Path,
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		reader = store
 		writers = append(writers, store)
@@ -1379,28 +1712,119 @@ func initStorage(cfg *Config) (storage.SpanReader, []storage.SpanWriter, func(),
 			Location:  cfg.Storage.BigQuery.Location,
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		reader = store
 		writers = append(writers, store)
 		closers = append(closers, func() { _ = store.Close() })
+	case "postgres":
+		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		pgStore = store
+		reader = store
+		writers = append(writers, store)
+		closers = append(closers, func() { _ = store.Close() })
+	case "doris":
+		dw, err := newDorisWriterFromConfig(cfg.Storage.Doris)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		closers = append(closers, func() { _ = dw.Close() })
+		dr, err := newDorisReaderFromConfig(cfg.Storage.Doris)
+		if err != nil {
+			cleanupOnErr()
+			return nil, nil, nil, nil, err
+		}
+		if dr == nil {
+			cleanupOnErr()
+			return nil, nil, nil, nil, fmt.Errorf("storage.doris.reader_dsn is required for doris backend")
+		}
+		closers = append(closers, func() { _ = dr.Close() })
+		reader = dr
+		writers = append(writers, dw)
+	case "tiered":
+		store, err := openPostgresStore(context.Background(), cfg.Storage.Postgres.DSN, cfg)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		pgStore = store
+		closers = append(closers, func() { _ = store.Close() })
+
+		var dw *dorisstore.Writer
+		if cfg.Storage.Doris.FEURL != "" {
+			dw, err = newDorisWriterFromConfig(cfg.Storage.Doris)
+			if err != nil {
+				cleanupOnErr()
+				return nil, nil, nil, nil, err
+			}
+			closers = append(closers, func() { _ = dw.Close() })
+		}
+
+		dr, err := newDorisReaderFromConfig(cfg.Storage.Doris)
+		if err != nil {
+			cleanupOnErr()
+			return nil, nil, nil, nil, err
+		}
+		if dr != nil {
+			closers = append(closers, func() { _ = dr.Close() })
+		}
+
+		if dw != nil {
+			backfillInterval, err := parseOptionalDuration(cfg.Storage.Doris.BackfillInterval, "storage.doris.backfill_interval")
+			if err != nil {
+				cleanupOnErr()
+				return nil, nil, nil, nil, err
+			}
+			bf := dorisstore.NewBackfillWorker(store, dw, dorisstore.BackfillConfig{
+				PollInterval: backfillInterval,
+				BatchSize:    cfg.Storage.Doris.BackfillBatchSize,
+			})
+			bf.Start()
+			closers = append(closers, bf.Stop)
+		}
+
+		var coldReader storage.SpanReader
+		if dr != nil {
+			coldReader = dr
+		}
+		var coldWriter storage.SpanWriter
+		if dw != nil {
+			coldWriter = dw
+		}
+		tStore, err := tieredstore.New(tieredstore.Config{
+			Hot:           store,
+			ColdReader:    coldReader,
+			ColdWriter:    coldWriter,
+			HotWindowDays: cfg.Storage.Doris.HotWindowDays,
+		})
+		if err != nil {
+			cleanupOnErr()
+			return nil, nil, nil, nil, err
+		}
+		reader = tStore
+		writers = append(writers, tStore)
+		closers = append(closers, func() { _ = tStore.Close() })
 	default:
-		return nil, nil, nil, fmt.Errorf("unknown storage backend: %s", cfg.Storage.Backend)
+		return nil, nil, nil, nil, fmt.Errorf("unknown storage backend: %s", cfg.Storage.Backend)
 	}
 
 	// Append optional OTLP export sink.
 	if cfg.Sinks.OTLP.Enabled {
 		otlpW, err := otlpexporter.New(context.Background(), otlpexporter.Config{
-			Endpoint:    cfg.Sinks.OTLP.Endpoint,
-			Protocol:    cfg.Sinks.OTLP.Protocol,
-			Headers:     cfg.Sinks.OTLP.Headers,
-			Insecure:    cfg.Sinks.OTLP.Insecure,
-			Compression: cfg.Sinks.OTLP.Compression,
-			TimeoutSec:  cfg.Sinks.OTLP.TimeoutSec,
+			Endpoint:       cfg.Sinks.OTLP.Endpoint,
+			Protocol:       cfg.Sinks.OTLP.Protocol,
+			Headers:        cfg.Sinks.OTLP.Headers,
+			Insecure:       cfg.Sinks.OTLP.Insecure,
+			Compression:    cfg.Sinks.OTLP.Compression,
+			TimeoutSec:     cfg.Sinks.OTLP.TimeoutSec,
+			IncludeContent: cfg.Sinks.OTLP.IncludeContent,
 		})
 		if err != nil {
 			if cfg.Sinks.OTLP.Required {
-				return nil, nil, nil, fmt.Errorf("otlp exporter required but failed to initialize: %w", err)
+				cleanupOnErr()
+				return nil, nil, nil, nil, fmt.Errorf("otlp exporter required but failed to initialize: %w", err)
 			}
 			slog.Error("failed to initialize OTLP exporter (non-fatal)", "error", err)
 		} else {
@@ -1411,13 +1835,13 @@ func initStorage(cfg *Config) (storage.SpanReader, []storage.SpanWriter, func(),
 	}
 
 	closeFn := func() {
-		// Reverse order: close sinks before primary storage.
+		// Reverse order: close workers/sinks/tiered before primary Postgres pool.
 		for i := len(closers) - 1; i >= 0; i-- {
 			closers[i]()
 		}
 	}
 
-	return reader, writers, closeFn, nil
+	return pgStore, reader, writers, closeFn, nil
 }
 
 // parseConfig parses configuration from raw YAML bytes, rejecting unknown fields (#708),
@@ -1444,11 +1868,60 @@ func parseConfig(data []byte) (*Config, error) {
 	if cfg.Server.Port == 0 {
 		cfg.Server.Port = 8181
 	}
+	if env := os.Getenv("CANDELA_ADMIN_ADDR"); env != "" {
+		cfg.Server.AdminAddr = env
+	}
+	if env := os.Getenv("CANDELA_STORAGE_BACKEND"); env != "" {
+		cfg.Storage.Backend = env
+	}
 	if cfg.Storage.Backend == "" {
 		cfg.Storage.Backend = "duckdb"
 	}
 	if cfg.Storage.SQLite.Path == "" && cfg.Storage.SQLite.DSN != "" {
 		cfg.Storage.SQLite.Path = cfg.Storage.SQLite.DSN
+	}
+
+	// Postgres storage & pool env overrides.
+	if env := os.Getenv("CANDELA_POSTGRES_DSN"); env != "" {
+		cfg.Storage.Postgres.DSN = env
+	}
+	if env := os.Getenv("CANDELA_POSTGRES_MAX_CONNS"); env != "" {
+		if val, err := strconv.ParseInt(env, 10, 32); err == nil && val > 0 {
+			cfg.Storage.Postgres.MaxConns = int32(val)
+		}
+	}
+	if env := os.Getenv("CANDELA_POSTGRES_RETENTION_DAYS"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil && val > 0 {
+			cfg.Storage.Postgres.RetentionDays = val
+		}
+	}
+
+	// Doris env overrides.
+	if env := os.Getenv("CANDELA_DORIS_FE_URL"); env != "" {
+		cfg.Storage.Doris.FEURL = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_READER_DSN"); env != "" {
+		cfg.Storage.Doris.ReaderDSN = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_DATABASE"); env != "" {
+		cfg.Storage.Doris.Database = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_TABLE"); env != "" {
+		cfg.Storage.Doris.Table = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_USERNAME"); env != "" {
+		cfg.Storage.Doris.Username = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_PASSWORD"); env != "" {
+		cfg.Storage.Doris.Password = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_ALLOWED_BE_HOST_PATTERN"); env != "" {
+		cfg.Storage.Doris.AllowedBEHostPattern = env
+	}
+	if env := os.Getenv("CANDELA_DORIS_HOT_WINDOW_DAYS"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil && val > 0 {
+			cfg.Storage.Doris.HotWindowDays = val
+		}
 	}
 
 	// Catalog backend: env var override, then default to "config".
@@ -1506,22 +1979,73 @@ func parseConfig(data []byte) (*Config, error) {
 		cfg.Proxy.PassthroughHeaders = append(cfg.Proxy.PassthroughHeaders, splitCommaTrimmed(env)...)
 	}
 
-	// Service account default daily budget — env var override.
+	// Service account default daily budget & strict fail-closed flag.
 	// Default $10/day is set before YAML unmarshal; explicit YAML 0 or env 0 disables.
 	if env := os.Getenv("CANDELA_SA_DAILY_BUDGET_USD"); env != "" {
 		if val, err := strconv.ParseFloat(env, 64); err == nil && val >= 0 {
 			cfg.ServiceAccounts.DefaultDailyBudgetUSD = val
 		}
 	}
+	if env := os.Getenv("CANDELA_STRICT_SA_BUDGET"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.ServiceAccounts.StrictBudget = val
+		}
+	}
+	if env := os.Getenv("CANDELA_PROXY_INCLUDE_CONTENT"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.Proxy.IncludeContent = val
+		}
+	}
+	if env := os.Getenv("CANDELA_OTLP_INCLUDE_CONTENT"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.Sinks.OTLP.IncludeContent = val
+		}
+	}
 
-	// Auth: dev mode — env var override.
+	// Auth: dev mode, auto-provisioning, and BFF OIDC env overrides.
 	if env := os.Getenv("CANDELA_DEV_MODE"); env != "" {
 		if val, err := strconv.ParseBool(env); err == nil {
 			cfg.Auth.DevMode = val
 		}
 	}
+	if env := os.Getenv("CANDELA_AUTO_PROVISION_USERS"); env != "" {
+		if val, err := strconv.ParseBool(env); err == nil {
+			cfg.Auth.AutoProvisionUsers = val
+		}
+	}
+	if env := os.Getenv("CANDELA_DEFAULT_USER_DAILY_BUDGET_USD"); env != "" {
+		if val, err := strconv.ParseFloat(env, 64); err == nil && val >= 0 {
+			cfg.Auth.DefaultUserDailyBudgetUSD = val
+		}
+	}
+	if env := os.Getenv("CANDELA_ADMIN_ROLE_CLAIM"); env != "" {
+		cfg.Auth.AdminRoleClaim = env
+	}
+	if env := os.Getenv("CANDELA_ADMIN_ROLE_VALUE"); env != "" {
+		cfg.Auth.AdminRoleValue = env
+	}
+	cfg.Auth.BFF.ApplyEnvOverrides()
 
 	return &cfg, nil
+}
+
+// applyCLIFlags parses supported CLI flags (--backend, --admin-addr) and applies
+// any explicitly provided values over config/environment defaults.
+func applyCLIFlags(cfg *Config, args []string) error {
+	fs := flag.NewFlagSet("candela-server", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	backendFlag := fs.String("backend", "", "Storage backend (duckdb, sqlite, bigquery, postgres, doris, tiered)")
+	adminAddrFlag := fs.String("admin-addr", "", "Admin/metrics HTTP listen address (e.g. :9090)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *backendFlag != "" {
+		cfg.Storage.Backend = *backendFlag
+	}
+	if *adminAddrFlag != "" {
+		cfg.Server.AdminAddr = *adminAddrFlag
+	}
+	return nil
 }
 
 func splitCommaTrimmed(raw string) []string {
@@ -1576,15 +2100,20 @@ func logEffectiveConfig(cfg *Config) {
 	slog.Info("⚙️  effective configuration",
 		"server.host", cfg.Server.Host,
 		"server.port", cfg.Server.Port,
+		"server.admin_addr", cfg.Server.AdminAddr,
 		"storage.backend", cfg.Storage.Backend,
 		"proxy.enabled", cfg.Proxy.Enabled,
+		"proxy.include_content", cfg.Proxy.IncludeContent,
 		"proxy.project_id", cfg.Proxy.ProjectID,
 		"proxy.vertex_ai.region", cfg.Proxy.VertexAI.Region,
 		"proxy.vertex_ai.strict_residency", cfg.Proxy.VertexAI.StrictResidency,
 		"proxy.vertex_ai.flex_paygo_allow_global", cfg.Proxy.VertexAI.FlexPayGoAllowGlobal,
 		"proxy.vertex_ai.flex_paygo_sas", len(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts),
+		"service_accounts.strict_budget", cfg.ServiceAccounts.StrictBudget,
 		"catalog.backend", cfg.Catalog.Backend,
 		"auth.mode", authMode,
+		"auth.bff_enabled", cfg.Auth.BFF.Enabled,
+		"auth.auto_provision_users", cfg.Auth.AutoProvisionUsers,
 		"auth.task_budget_allowed_sas", len(cfg.Auth.TaskBudgetAllowedServiceAccounts),
 		"budget.timezone", cfg.Budget.Timezone,
 		"cors.allowed_origins", cfg.CORS.AllowedOrigins,
@@ -1592,6 +2121,7 @@ func logEffectiveConfig(cfg *Config) {
 		"notifications.webhook_enabled", cfg.Notifications.Webhook.Enabled,
 		"notifications.webhook_secret", webhookSecretStatus,
 		"sinks.otlp_enabled", cfg.Sinks.OTLP.Enabled,
+		"sinks.otlp_include_content", cfg.Sinks.OTLP.IncludeContent,
 		"sinks.otlp_headers_configured", otlpHeadersConfigured,
 	)
 }
@@ -1618,13 +2148,15 @@ func corsMiddleware(next http.Handler, origins []string) http.Handler {
 
 		if allowAll && origin != "" {
 			// Reflect the request origin instead of "*" because the CORS spec
-			// forbids wildcard when credentials (Authorization) are in play (#659).
+			// forbids wildcard when credentials (Authorization/Cookie) are in play (#659).
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")
 		} else if allowAll {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if allowed[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Add("Vary", "Origin")
 		}
 
@@ -1648,7 +2180,7 @@ type MetricsDeps struct {
 	UserStore storage.UserStore
 	DevMode   bool
 	LLMProxy  *proxy.Proxy
-	SpendOB   *spendoutbox.Outbox
+	SpendOB   storage.SpendOutbox
 	Processor *processor.SpanProcessor
 }
 

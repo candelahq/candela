@@ -28,6 +28,7 @@ import (
 
 	"github.com/candelahq/candela/pkg/catalog"
 	"github.com/candelahq/candela/pkg/costcalc"
+	pgstore "github.com/candelahq/candela/pkg/storage/postgres"
 )
 
 // seedResult holds the outcome counters from a seedEntries run.
@@ -38,16 +39,22 @@ type seedResult struct {
 }
 
 func main() {
-	projectID := flag.String("project-id", "", "GCP Project ID (required)")
+	backendDefault := os.Getenv("CANDELA_CATALOG_BACKEND")
+	if backendDefault == "" {
+		backendDefault = "firestore"
+	}
+	backend := flag.String("backend", backendDefault, "Catalog backend: firestore or postgres")
+	dsn := flag.String("dsn", os.Getenv("CANDELA_POSTGRES_DSN"), "PostgreSQL DSN (for --backend=postgres)")
+	projectID := flag.String("project-id", "", "GCP Project ID (required for --backend=firestore)")
 	databaseID := flag.String("database-id", "(default)", "Firestore database ID")
 	collection := flag.String("collection", "model_catalog", "Firestore collection name")
 	fromFile := flag.String("from", "", "Read model entries from an external YAML/JSON file instead of embedded pricing")
 	merge := flag.Bool("merge", false, "Skip existing entries instead of overwriting (upsert only new)")
-	dryRun := flag.Bool("dry-run", false, "Print entries without writing to Firestore")
+	dryRun := flag.Bool("dry-run", false, "Print entries without writing to catalog store")
 	flag.Parse()
 
-	if *projectID == "" {
-		log.Fatal("--project-id flag is required")
+	if err := validateSeedFlags(*backend, *dsn, *projectID, *dryRun); err != nil {
+		log.Fatal(err)
 	}
 
 	var (
@@ -69,8 +76,8 @@ func main() {
 		source = "embedded defaults"
 	}
 
-	fmt.Printf("🕯️  seed-catalog (project=%s database=%s collection=%s dry-run=%v)\n\n",
-		*projectID, *databaseID, *collection, *dryRun)
+	fmt.Printf("🕯️  seed-catalog (backend=%s project=%s database=%s collection=%s dry-run=%v)\n\n",
+		*backend, *projectID, *databaseID, *collection, *dryRun)
 	fmt.Printf("Found %d model pricing entries from %s.\n\n", len(entries), source)
 
 	if *dryRun {
@@ -88,15 +95,12 @@ func main() {
 		return
 	}
 
-	// Create Firestore client and store.
 	ctx := context.Background()
-	client, err := firestore.NewClientWithDatabase(ctx, *projectID, *databaseID)
+	store, closeFn, err := openCatalogStore(ctx, *backend, *dsn, *projectID, *databaseID, *collection)
 	if err != nil {
-		log.Fatalf("firestore client: %v", err)
+		log.Fatal(err)
 	}
-	defer func() { _ = client.Close() }()
-
-	store := catalog.NewFirestoreStore(client, *collection)
+	defer closeFn()
 
 	result, err := seedEntries(ctx, store, entries, *merge)
 	if err != nil {
@@ -113,6 +117,44 @@ func main() {
 	fmt.Println(".")
 	if result.errors > 0 {
 		os.Exit(1)
+	}
+}
+
+func validateSeedFlags(backend, dsn, projectID string, dryRun bool) error {
+	switch backend {
+	case "firestore":
+		if projectID == "" {
+			return fmt.Errorf("--project-id flag is required for --backend=firestore")
+		}
+	case "postgres":
+		if !dryRun && dsn == "" {
+			return fmt.Errorf("--dsn or CANDELA_POSTGRES_DSN is required for --backend=postgres")
+		}
+	default:
+		return fmt.Errorf("unknown --backend %q (expected firestore or postgres)", backend)
+	}
+	return nil
+}
+
+func openCatalogStore(ctx context.Context, backend, dsn, projectID, databaseID, collection string) (catalog.ModelCatalogStore, func(), error) {
+	switch backend {
+	case "postgres":
+		pg, err := pgstore.New(ctx, pgstore.Config{
+			DSN:               dsn,
+			DisablePartitions: true,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("postgres store: %w", err)
+		}
+		return pg.CatalogStore(), func() { _ = pg.Close() }, nil
+	case "firestore":
+		client, err := firestore.NewClientWithDatabase(ctx, projectID, databaseID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("firestore client: %w", err)
+		}
+		return catalog.NewFirestoreStore(client, collection), func() { _ = client.Close() }, nil
+	default:
+		return nil, nil, fmt.Errorf("unknown backend: %s", backend)
 	}
 }
 

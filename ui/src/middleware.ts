@@ -1,31 +1,15 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-interface DecodedToken {
-  sub?: string;
-  email?: string;
-  role?: string | number;
-  admin?: boolean;
-  candela_role?: string;
-  exp?: number;
-  [key: string]: unknown;
-}
-
-/**
- * Parses JWT payload without third-party dependencies for Next.js edge/server runtime.
- */
-export function parseJwtPayload(token: string): DecodedToken | null {
-  try {
-    const parts = token.split(".");
-    if (parts.length < 2) return null;
-    const base64Url = parts[1];
-    const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
-    const jsonPayload = atob(padded);
-    return JSON.parse(jsonPayload);
-  } catch {
-    return null;
-  }
+interface AuthMeResponse {
+  authenticated?: boolean;
+  configured?: boolean;
+  dev_mode?: boolean;
+  user?: {
+    id?: string;
+    email?: string;
+    role?: string;
+  };
 }
 
 /**
@@ -114,116 +98,72 @@ export function renderAccessDenied(): NextResponse {
   });
 }
 
+function redirectToLogin(request: NextRequest, pathname: string): NextResponse {
+  const loginUrl = new URL("/login", request.url);
+  loginUrl.searchParams.set("from", pathname);
+  return NextResponse.redirect(loginUrl);
+}
+
 /**
  * Server-side Route Guard Middleware.
- * Protects /admin routes before Next.js page components or JS bundles are served.
+ * Protects /admin routes by validating the opaque BFF session cookie or Bearer token
+ * against the backend /auth/me endpoint before any admin JS bundles are served.
  */
 export async function middleware(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
 
-  // Only guard /admin routes
   if (!pathname.startsWith("/admin")) {
     return NextResponse.next();
   }
 
-  const sessionCookie = request.cookies.get("__session")?.value;
-  const roleCookie = request.cookies.get("candela_role")?.value;
-  const authHeader = request.headers.get("authorization");
-  const bearerToken = authHeader?.startsWith("Bearer ")
-    ? authHeader.slice(7)
-    : null;
+  const cookieHeader = request.headers.get("cookie") ?? "";
+  const authHeader = request.headers.get("authorization") ?? "";
+  const hasSessionCookie = Boolean(
+    request.cookies.get("__Host-candela_session")?.value ||
+      request.cookies.get("candela_session")?.value,
+  );
+  const hasBearer = authHeader.startsWith("Bearer ");
 
-  const token = sessionCookie || bearerToken;
+  const backendUrl = process.env.BACKEND_URL || "http://localhost:8080";
+  const forwardHeaders: Record<string, string> = {};
+  if (cookieHeader) {
+    forwardHeaders.cookie = cookieHeader;
+  }
+  if (authHeader) {
+    forwardHeaders.authorization = authHeader;
+  }
 
-  const isTestOrDevWithoutFirebase =
-    process.env.NODE_ENV === "test" ||
-    !process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+  try {
+    const res = await fetch(`${backendUrl}/auth/me`, {
+      method: "GET",
+      headers: forwardHeaders,
+      cache: "no-store",
+    });
 
-  if (isTestOrDevWithoutFirebase) {
-    // In test or local dev without Firebase, check explicit admin indicator
-    if (roleCookie === "admin") {
-      return NextResponse.next();
-    }
-
-    if (token) {
-      const claims = parseJwtPayload(token);
-      if (
-        claims &&
-        (claims.role === "admin" ||
-          claims.role === 2 ||
-          claims.admin === true ||
-          claims.candela_role === "admin")
-      ) {
-        return NextResponse.next();
+    if (!res.ok) {
+      if (!hasSessionCookie && !hasBearer) {
+        return redirectToLogin(request, pathname);
       }
+      return renderAccessDenied();
     }
 
-    // Explicit non-admin or unauthenticated
+    const data = (await res.json()) as AuthMeResponse;
+    if (!data.configured) {
+      return data.dev_mode ? NextResponse.next() : renderAccessDenied();
+    }
+    if (!data.authenticated) {
+      return redirectToLogin(request, pathname);
+    }
+    if (data.user?.role !== "admin") {
+      return renderAccessDenied();
+    }
+    return NextResponse.next();
+  } catch {
+    if (!hasSessionCookie && !hasBearer) {
+      return redirectToLogin(request, pathname);
+    }
     return renderAccessDenied();
   }
-
-  // Production with Firebase configured: require valid token
-  if (!token) {
-    const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("from", pathname);
-    return NextResponse.redirect(loginUrl);
-  }
-
-  const claims = parseJwtPayload(token);
-  if (!claims) {
-    const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("from", pathname);
-    return NextResponse.redirect(loginUrl);
-  }
-
-  // Reject expired tokens
-  if (claims.exp && claims.exp * 1000 < Date.now()) {
-    const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("from", pathname);
-    return NextResponse.redirect(loginUrl);
-  }
-
-  // Check role from token claims first
-  let isAdmin =
-    claims.role === "admin" ||
-    claims.admin === true ||
-    claims.candela_role === "admin" ||
-    claims.role === 2;
-
-  // If not in token claims, verify against the backend service
-  if (!isAdmin) {
-    const backendUrl = process.env.BACKEND_URL || "http://localhost:8080";
-    try {
-      const res = await fetch(
-        `${backendUrl}/candela.v1.UserService/GetCurrentUser`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-          body: "{}",
-        },
-      );
-      if (res.ok) {
-        const data = await res.json();
-        const role = data?.user?.role;
-        isAdmin =
-          role === "USER_ROLE_ADMIN" ||
-          role === 2 ||
-          role === "admin";
-      }
-    } catch {
-      // Backend unreachable: fail-closed
-      isAdmin = false;
-    }
-  }
-
-  if (!isAdmin) {
-    return renderAccessDenied();
-  }
-
-  return NextResponse.next();
 }
 
 export const config = {

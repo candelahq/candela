@@ -1,0 +1,333 @@
+package doris
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/candelahq/candela/pkg/storage"
+	"github.com/candelahq/candela/pkg/storage/postgres"
+)
+
+func TestEncodeNDJSONLine_ZeroPHIAndCanonicalSchema(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 20, 30, 123456000, time.UTC)
+	sp := storage.Span{
+		SpanID:        "span-1",
+		TraceID:       "trace-1",
+		ParentSpanID:  "root-0",
+		Name:          "openai.chat",
+		Kind:          storage.SpanKindLLM,
+		Status:        storage.SpanStatusOK,
+		StatusMessage: "",
+		StartTime:     now,
+		EndTime:       now.Add(250 * time.Millisecond),
+		Duration:      250 * time.Millisecond,
+		ProjectID:     "proj-1",
+		Environment:   "prod",
+		ServiceName:   "gateway",
+		UserID:        "alice@example.com",
+		SessionID:     "sess-1",
+		TenantID:      "tenant-1",
+		JobID:         "job-1",
+		TraceGroup:    "grp-1",
+		GenAI: &storage.GenAIAttributes{
+			Model:               "gpt-4o",
+			Provider:            "openai",
+			InputTokens:         100,
+			OutputTokens:        50,
+			TotalTokens:         150,
+			PromptTokens:        100,
+			CacheReadTokens:     20,
+			CacheCreationTokens: 10,
+			ThinkingTokens:      5,
+			CostUSD:             0.0125,
+			CacheCostUSD:        0.001,
+			InputRate:           2.5,
+			OutputRate:          10.0,
+			DiscountPercent:     0.1,
+			GlobalDiscount:      0.05,
+			InputContent:        "SECRET PROMPT PHI",
+			OutputContent:       "SECRET COMPLETION PHI",
+			ReasoningContent:    "SECRET REASONING PHI",
+		},
+		Labels: map[string]string{
+			"env":           "prod",
+			"gen_ai.prompt": "should-be-stripped",
+		},
+		Attributes: map[string]string{
+			"http.request_id":   "req-1",
+			"gen_ai.completion": "should-be-stripped",
+			"reasoning_content": "should-be-stripped",
+		},
+	}
+
+	line, err := encodeNDJSONLine(sp)
+	if err != nil {
+		t.Fatalf("encodeNDJSONLine: %v", err)
+	}
+	raw := string(line)
+	for _, forbidden := range []string{
+		"SECRET PROMPT PHI",
+		"SECRET COMPLETION PHI",
+		"SECRET REASONING PHI",
+		"should-be-stripped",
+		"input_content",
+		"output_content",
+		"reasoning_content",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("NDJSON must not contain %q, got: %s", forbidden, raw)
+		}
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(line, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["start_time"] != "2026-12-12 10:20:30.123456" {
+		t.Errorf("start_time = %v", decoded["start_time"])
+	}
+	if decoded["duration_ms"] != float64(250) {
+		t.Errorf("duration_ms = %v", decoded["duration_ms"])
+	}
+	if decoded["status"] != "OK" {
+		t.Errorf("status = %v", decoded["status"])
+	}
+	if decoded["model"] != "gpt-4o" || decoded["provider"] != "openai" {
+		t.Errorf("model/provider = %v/%v", decoded["model"], decoded["provider"])
+	}
+	if decoded["job_id"] != "job-1" || decoded["tenant_id"] != "tenant-1" {
+		t.Errorf("job_id/tenant_id = %v/%v", decoded["job_id"], decoded["tenant_id"])
+	}
+}
+
+func TestWriter_StreamLoadRedirectWithAuthPattern(t *testing.T) {
+	var beAuth atomic.Value
+	var beBody atomic.Value
+	var beHeaders http.Header
+
+	beSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		beAuth.Store(r.Header.Get("Authorization"))
+		beHeaders = r.Header.Clone()
+		b, _ := io.ReadAll(r.Body)
+		beBody.Store(string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK"}`))
+	}))
+	defer beSrv.Close()
+
+	feSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/candela/llm_spans/_stream_load" {
+			http.Error(w, "bad path", http.StatusNotFound)
+			return
+		}
+		http.Redirect(w, r, beSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer feSrv.Close()
+
+	beURL, _ := url.Parse(beSrv.URL)
+	w, err := NewWriter(WriterConfig{
+		FEURL:                feSrv.URL,
+		Database:             "internal.candela",
+		Table:                "llm_spans",
+		Username:             "writer_user",
+		Password:             "writer_pass",
+		AllowedBEHostPattern: beURL.Host,
+		FlushInterval:        time.Hour,
+		FlushRows:            2,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// 1 span stays buffered (< FlushRows=2).
+	if err := w.IngestSpans(context.Background(), []storage.Span{
+		{SpanID: "s1", TraceID: "t1", Name: "chat", StartTime: time.Now().UTC(), EndTime: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("IngestSpans 1: %v", err)
+	}
+	if beAuth.Load() != nil {
+		t.Fatal("expected first span to remain buffered before threshold")
+	}
+
+	// 2nd span triggers coalescer flush.
+	if err := w.IngestSpans(context.Background(), []storage.Span{
+		{SpanID: "s2", TraceID: "t1", Name: "chat", StartTime: time.Now().UTC(), EndTime: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("IngestSpans 2: %v", err)
+	}
+
+	gotAuth, _ := beAuth.Load().(string)
+	if !strings.HasPrefix(gotAuth, "Basic ") {
+		t.Fatalf("BE did not receive Basic Auth on allowed redirect, got %q", gotAuth)
+	}
+	if beHeaders.Get("format") != "json" || beHeaders.Get("read_json_by_line") != "true" || beHeaders.Get("group_commit") != "async_mode" {
+		t.Errorf("unexpected stream load headers: %v", beHeaders)
+	}
+	gotBody, _ := beBody.Load().(string)
+	lines := strings.Split(strings.TrimSpace(gotBody), "\n")
+	if len(lines) != 2 {
+		t.Errorf("expected 2 NDJSON lines, got %d: %q", len(lines), gotBody)
+	}
+}
+
+func TestWriter_StreamLoadRejectsDisallowedRedirect(t *testing.T) {
+	var evilCalled atomic.Bool
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilCalled.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	feSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/api/candela/llm_spans/_stream_load", http.StatusTemporaryRedirect)
+	}))
+	defer feSrv.Close()
+
+	w, err := NewWriter(WriterConfig{
+		FEURL:                feSrv.URL,
+		Database:             "candela",
+		Table:                "llm_spans",
+		Username:             "writer_user",
+		Password:             "writer_pass",
+		AllowedBEHostPattern: "*.doris.svc.cluster.local:8040",
+		FlushInterval:        time.Hour,
+		FlushRows:            1,
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	err = w.IngestSpans(context.Background(), []storage.Span{
+		{SpanID: "s1", TraceID: "t1", Name: "chat", StartTime: time.Now().UTC(), EndTime: time.Now().UTC()},
+	})
+	if err == nil || !strings.Contains(err.Error(), "disallowed host") {
+		t.Fatalf("expected disallowed host redirect error, got: %v", err)
+	}
+	if evilCalled.Load() {
+		t.Fatal("evil redirect target must never be contacted")
+	}
+}
+
+func TestMatchHostPattern(t *testing.T) {
+	tests := []struct {
+		hostPort string
+		pattern  string
+		want     bool
+	}{
+		{"doris-be-0.doris.svc.cluster.local:8040", "*.doris.svc.cluster.local:8040", true},
+		{"doris-be-0.doris.svc.cluster.local:9090", "*.doris.svc.cluster.local:8040", false},
+		{"doris-be-0.doris.svc.cluster.local:8040", "*.doris.svc.cluster.local", true},
+		{"evil.com:8040", "*.doris.svc.cluster.local:8040", false},
+		{"127.0.0.1:18040", "127.0.0.1:*", true},
+	}
+	for _, tc := range tests {
+		if got := matchHostPattern(tc.hostPort, tc.pattern); got != tc.want {
+			t.Errorf("matchHostPattern(%q, %q) = %v, want %v", tc.hostPort, tc.pattern, got, tc.want)
+		}
+	}
+}
+
+func TestSanitizeTableRef(t *testing.T) {
+	ref, err := sanitizeTableRef("internal.candela", "llm_spans")
+	if err != nil || ref != "`internal`.`candela`.`llm_spans`" {
+		t.Fatalf("got (%q, %v)", ref, err)
+	}
+	if _, err := sanitizeTableRef("candela; DROP TABLE", "llm_spans"); err == nil {
+		t.Error("expected SQL injection identifier to be rejected")
+	}
+}
+
+type mockHotSource struct {
+	cursor postgres.SyncCursor
+	spans  []storage.Span
+}
+
+func (m *mockHotSource) GetDorisSyncCursor(context.Context, string) (*postgres.SyncCursor, error) {
+	c := m.cursor
+	return &c, nil
+}
+
+func (m *mockHotSource) UpdateDorisSyncCursor(_ context.Context, _ string, cursor postgres.SyncCursor) error {
+	m.cursor = cursor
+	return nil
+}
+
+func (m *mockHotSource) ReadSpansAfterCursor(_ context.Context, cursor postgres.SyncCursor, limit int) ([]storage.Span, error) {
+	var out []storage.Span
+	for _, sp := range m.spans {
+		if cursor.LastSyncedStartTime.IsZero() ||
+			sp.StartTime.After(cursor.LastSyncedStartTime) ||
+			(sp.StartTime.Equal(cursor.LastSyncedStartTime) && sp.SpanID > cursor.LastSyncedSpanID) {
+			out = append(out, sp)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+type mockBackfillTarget struct {
+	ingested []storage.Span
+	flushErr error
+}
+
+func (m *mockBackfillTarget) IngestSpans(_ context.Context, spans []storage.Span) error {
+	m.ingested = append(m.ingested, spans...)
+	return nil
+}
+
+func (m *mockBackfillTarget) Flush(context.Context) error {
+	return m.flushErr
+}
+
+func TestBackfillWorker_AdvancesCursorOnlyOnFlushSuccess(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	src := &mockHotSource{
+		spans: []storage.Span{
+			{SpanID: "s1", TraceID: "t1", StartTime: t0},
+			{SpanID: "s2", TraceID: "t2", StartTime: t0.Add(time.Minute)},
+		},
+	}
+	target := &mockBackfillTarget{flushErr: errors.New("doris unavailable")}
+	w := NewBackfillWorker(src, target, BackfillConfig{BatchSize: 10})
+
+	// Failed flush must NOT advance cursor.
+	if _, err := w.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected RunOnce to fail when Flush fails")
+	}
+	if !src.cursor.LastSyncedStartTime.IsZero() {
+		t.Fatalf("cursor advanced despite flush failure: %+v", src.cursor)
+	}
+
+	// Now succeed -> cursor advances to s2.
+	target.flushErr = nil
+	target.ingested = nil
+	n, err := w.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("synced = %d, want 2", n)
+	}
+	if src.cursor.LastSyncedSpanID != "s2" || !src.cursor.LastSyncedStartTime.Equal(t0.Add(time.Minute)) {
+		t.Errorf("unexpected cursor: %+v", src.cursor)
+	}
+
+	// Next run has 0 new spans.
+	n2, err := w.RunOnce(context.Background())
+	if err != nil || n2 != 0 {
+		t.Errorf("second RunOnce = (%d, %v), want (0, nil)", n2, err)
+	}
+}

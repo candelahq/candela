@@ -104,7 +104,7 @@ func (s *Store) EnsurePartitions(ctx context.Context, now time.Time) error {
 		JOIN pg_class c ON c.oid = i.inhrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE parent.relname = 'spans'
-		  AND n.nspname = current_schema()
+			AND n.nspname = current_schema()
 	`)
 	if err != nil {
 		return fmt.Errorf("listing span partitions: %w", err)

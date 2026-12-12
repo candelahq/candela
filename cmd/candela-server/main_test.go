@@ -13,7 +13,11 @@ import (
 	"testing"
 
 	"github.com/candelahq/candela/pkg/auth"
+	candelaotel "github.com/candelahq/candela/pkg/otel"
 	"github.com/candelahq/candela/pkg/storage"
+	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/otel"
 )
 
 func TestValidateAuthConfig(t *testing.T) {
@@ -797,5 +801,38 @@ func TestParseConfig_ContainerEnvFallbacksAndPasswordFiles(t *testing.T) {
 	flags.apply(loaded)
 	if loaded.Server.Port != 9200 || loaded.Storage.Backend != "postgres" {
 		t.Errorf("loaded --config mismatch: port=%d backend=%q", loaded.Server.Port, loaded.Storage.Backend)
+	}
+}
+
+func TestOTelSetup_ProxyMetrics_NoPanicAndPromScrape(t *testing.T) {
+	reg := promclient.NewRegistry()
+	shutdown, err := candelaotel.Setup(context.Background(), candelaotel.Config{
+		ServiceName:    "candela-server",
+		ServiceVersion: "test",
+		Registry:       reg,
+	})
+	if err != nil {
+		t.Fatalf("candelaotel.Setup: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	pm, err := candelaotel.NewProxyMetrics(otel.GetMeterProvider())
+	if err != nil {
+		t.Fatalf("NewProxyMetrics(otel.GetMeterProvider()): %v", err)
+	}
+	pm.PromptTokens.Add(context.Background(), 42)
+	pm.CacheReadTokens.Add(context.Background(), 12)
+
+	adminMux := newAdminMux(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), newHealthzHandler(), newReadyzHandler(nil, nil, nil))
+	rec := httptest.NewRecorder()
+	adminMux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"candela_proxy_prompt_tokens_total", "candela_proxy_cache_read_tokens_total"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected /metrics to contain %q, got:\n%s", want, body)
+		}
 	}
 }

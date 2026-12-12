@@ -1,34 +1,5 @@
 import { test, expect } from "@playwright/test";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8181";
-
-async function mockConnectRPC(
-  page: import("@playwright/test").Page,
-  servicePath: string,
-  responseBody: Record<string, unknown>,
-) {
-  await page.route(`${API_BASE}${servicePath}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(responseBody),
-    });
-  });
-}
-
-async function mockDevUser(page: import("@playwright/test").Page) {
-  await mockConnectRPC(page, "/candela.v1.UserService/GetCurrentUser", {
-    user: {
-      id: "dev-1",
-      email: "dev@test.com",
-      displayName: "Dev User",
-      role: 1,
-      status: 2,
-    },
-    budget: { limitUsd: 50, spentUsd: 5, periodType: 1 },
-    activeGrants: [],
-  });
-}
+import { API_BASE, mockConnectRPC, mockDevUser } from "./helpers/auth";
 
 /** Mock UserService.GetMyBudget — the hook now calls this in parallel with GetMyUsage. */
 async function mockBudget(

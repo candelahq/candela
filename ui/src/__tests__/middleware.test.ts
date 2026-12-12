@@ -116,4 +116,38 @@ describe("server-side route guard middleware (BFF OIDC)", () => {
       }),
     );
   });
+
+  it("uses candela_role fallback in NODE_ENV=test when backend is unreachable", async () => {
+    process.env.NODE_ENV = "test";
+    global.fetch = vi.fn().mockRejectedValue(new Error("ECONNREFUSED")) as unknown as typeof fetch;
+
+    const adminReq = new NextRequest("http://localhost:3000/admin/users", {
+      headers: { cookie: "candela_role=admin" },
+    });
+    const adminRes = await middleware(adminReq);
+    expect(adminRes.status).toBe(200);
+
+    const devReq = new NextRequest("http://localhost:3000/admin/users", {
+      headers: { cookie: "candela_role=developer" },
+    });
+    const devRes = await middleware(devReq);
+    expect(devRes.status).toBe(403);
+  });
+
+  it("fails closed in production when backend is unreachable", async () => {
+    process.env.NODE_ENV = "production";
+    global.fetch = vi.fn().mockRejectedValue(new Error("ECONNREFUSED")) as unknown as typeof fetch;
+
+    const unauthReq = new NextRequest("http://localhost:3000/admin/users", {
+      headers: { cookie: "candela_role=admin" },
+    });
+    const unauthRes = await middleware(unauthReq);
+    expect(unauthRes.status).toBe(307);
+
+    const cookieReq = new NextRequest("http://localhost:3000/admin/users", {
+      headers: { cookie: "__Host-candela_session=opaque-session" },
+    });
+    const cookieRes = await middleware(cookieReq);
+    expect(cookieRes.status).toBe(403);
+  });
 });

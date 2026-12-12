@@ -23,9 +23,9 @@ export default defineConfig({
   ],
 
   /**
-   * Start Next.js with NODE_ENV=test so it loads .env.test instead of
-   * .env.local. This disables Firebase Auth, letting AuthGuard pass
-   * through and allowing Playwright to render pages without login.
+   * Start Next.js in hermetic E2E test mode without a running Go backend.
+   * Server-side middleware falls back to test cookies only when CANDELA_E2E_TEST=true
+   * and BACKEND_URL is unreachable.
    */
   webServer: {
     command: "NODE_ENV=test pnpm run dev",
@@ -33,6 +33,7 @@ export default defineConfig({
     reuseExistingServer: !process.env.CI,
     timeout: 30_000,
     env: {
+      CANDELA_E2E_TEST: "true",
       NEXT_PUBLIC_DISABLE_ONBOARDING: "true",
     },
   },

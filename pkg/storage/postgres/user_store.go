@@ -543,7 +543,7 @@ func (s *Store) GetSpendHistory(ctx context.Context, userID string, days int) ([
 		SELECT period_key, spent_usd, all_tokens_used
 		FROM daily_spend
 		WHERE user_id = $1 AND period_key < $2 AND period_key >= $3
-		  AND (spent_usd > 0 OR all_tokens_used > 0)
+			AND (spent_usd > 0 OR all_tokens_used > 0)
 		ORDER BY period_key ASC
 	`, userID, today, startDate)
 	if err != nil {

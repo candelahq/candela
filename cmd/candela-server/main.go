@@ -31,6 +31,7 @@ import (
 	firebase "firebase.google.com/go/v4"
 	"github.com/go-sql-driver/mysql"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/otel"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"gopkg.in/yaml.v3"
@@ -1099,7 +1100,7 @@ func main() {
 
 		if len(activeProviders) > 0 {
 			flexPayGoAllowlist := auth.NewServiceAccountAllowlist(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts)
-			proxyMetrics, pmErr := candelaotel.NewProxyMetrics(nil)
+			proxyMetrics, pmErr := candelaotel.NewProxyMetrics(otel.GetMeterProvider())
 			if pmErr != nil {
 				slog.Warn("failed to initialize proxy metrics", "error", pmErr)
 			}

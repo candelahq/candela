@@ -85,9 +85,9 @@ func marshalStringSliceJSON(s []string) string {
 func (c *CatalogStore) List(ctx context.Context, includeDisabled bool) ([]catalog.Entry, error) {
 	query := `
 		SELECT provider, model_id, display_name, input_per_million, output_per_million,
-		       enabled, category, context_window, input_per_million_high, output_per_million_high,
-		       tier_threshold_tokens, aliases, allowed_tenants, discount_percent,
-		       provider_model_id, region, required_access, updated_at
+			enabled, category, context_window, input_per_million_high, output_per_million_high,
+			tier_threshold_tokens, aliases, allowed_tenants, discount_percent,
+			provider_model_id, region, required_access, updated_at
 		FROM catalog_models
 	`
 	if !includeDisabled {
@@ -115,9 +115,9 @@ func (c *CatalogStore) List(ctx context.Context, includeDisabled bool) ([]catalo
 func (c *CatalogStore) Get(ctx context.Context, provider, modelID string) (*catalog.Entry, error) {
 	row := c.pool.QueryRow(ctx, `
 		SELECT provider, model_id, display_name, input_per_million, output_per_million,
-		       enabled, category, context_window, input_per_million_high, output_per_million_high,
-		       tier_threshold_tokens, aliases, allowed_tenants, discount_percent,
-		       provider_model_id, region, required_access, updated_at
+			enabled, category, context_window, input_per_million_high, output_per_million_high,
+			tier_threshold_tokens, aliases, allowed_tenants, discount_percent,
+			provider_model_id, region, required_access, updated_at
 		FROM catalog_models
 		WHERE provider = $1 AND model_id = $2
 	`, provider, modelID)

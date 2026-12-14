@@ -392,6 +392,87 @@ func TestExtractCacheTokens_UnknownProvider(t *testing.T) {
 	}
 }
 
+func TestExtractCacheTokens_GeminiOAI_Variants(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		wantRead int64
+	}{
+		{
+			name:     "standard prompt_tokens_details.cached_tokens",
+			body:     `{"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}`,
+			wantRead: 4096,
+		},
+		{
+			name:     "prompt_tokens_details.cached_tokens takes precedence over fallbacks",
+			body:     `{"usage":{"prompt_tokens_details":{"cached_tokens":4096},"extra_content":{"google":{"cached_content_token_count":1024}},"cached_content_token_count":512},"usageMetadata":{"cachedContentTokenCount":256}}`,
+			wantRead: 4096,
+		},
+		{
+			name:     "vertex extra_content.google.cached_content_token_count",
+			body:     `{"usage":{"prompt_tokens":5000,"extra_content":{"google":{"cached_content_token_count":3072}}}}`,
+			wantRead: 3072,
+		},
+		{
+			name:     "vertex extra_content.google.cachedContentTokenCount",
+			body:     `{"usage":{"prompt_tokens":5000,"extra_content":{"google":{"cachedContentTokenCount":3000}}}}`,
+			wantRead: 3000,
+		},
+		{
+			name:     "zero prompt_tokens_details falls back to extra_content.google",
+			body:     `{"usage":{"prompt_tokens_details":{"cached_tokens":0},"extra_content":{"google":{"cached_content_token_count":2048}}}}`,
+			wantRead: 2048,
+		},
+		{
+			name:     "usage.cached_content_token_count",
+			body:     `{"usage":{"prompt_tokens":5000,"cached_content_token_count":1536}}`,
+			wantRead: 1536,
+		},
+		{
+			name:     "usage.cachedContentTokenCount",
+			body:     `{"usage":{"prompt_tokens":5000,"cachedContentTokenCount":1400}}`,
+			wantRead: 1400,
+		},
+		{
+			name:     "top-level usageMetadata.cachedContentTokenCount",
+			body:     `{"usage":{"prompt_tokens":5000},"usageMetadata":{"cachedContentTokenCount":1024}}`,
+			wantRead: 1024,
+		},
+		{
+			name:     "bare usage.cached_tokens excluded",
+			body:     `{"usage":{"cached_tokens":999}}`,
+			wantRead: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := extractCacheTokens("gemini-oai", []byte(tc.body))
+			if ct.CacheReadTokens != tc.wantRead {
+				t.Errorf("CacheReadTokens = %d, want %d", ct.CacheReadTokens, tc.wantRead)
+			}
+			if ct.CacheCreationTokens != 0 {
+				t.Errorf("CacheCreationTokens = %d, want 0", ct.CacheCreationTokens)
+			}
+		})
+	}
+
+	// Alternate keys are strictly for gemini-oai; openai must not extract them.
+	for _, body := range []string{
+		`{"usage":{"cached_tokens":999}}`,
+		`{"usage":{"extra_content":{"google":{"cached_content_token_count":3072}}}}`,
+		`{"usage":{"cached_content_token_count":1536}}`,
+		`{"usage":{"cachedContentTokenCount":1400}}`,
+		`{"usageMetadata":{"cachedContentTokenCount":1024}}`,
+	} {
+		ct := extractCacheTokens("openai", []byte(body))
+		if ct.CacheReadTokens != 0 || ct.CacheCreationTokens != 0 {
+			t.Errorf("openai should ignore non-OpenAI cache keys (%s), got read=%d creation=%d",
+				body, ct.CacheReadTokens, ct.CacheCreationTokens)
+		}
+	}
+}
+
 func TestExtractStreamingCacheTokens_Anthropic(t *testing.T) {
 	stream := []byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":50000,"cache_creation_input_tokens":200}}}
 data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}
@@ -469,6 +550,156 @@ data: [DONE]
 	}
 	if ct.CacheCreationTokens != 300 {
 		t.Errorf("CacheCreationTokens = %d, want 300", ct.CacheCreationTokens)
+	}
+}
+
+func TestExtractStreamingCacheTokens_OpenAI_PreservesPositiveAcrossTrailingChunks(t *testing.T) {
+	tests := []struct {
+		name     string
+		stream   string
+		wantRead int64
+	}{
+		{
+			name: "trailing chunk without usage",
+			stream: `data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+data: [DONE]
+`,
+			wantRead: 4096,
+		},
+		{
+			name: "trailing chunk with usage without prompt_tokens_details",
+			stream: `data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":10}}
+data: [DONE]
+`,
+			wantRead: 4096,
+		},
+		{
+			name: "trailing chunk with zero cached_tokens",
+			stream: `data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":0}}}
+data: [DONE]
+`,
+			wantRead: 4096,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := extractStreamingCacheTokens("openai", []byte(tc.stream))
+			if ct.CacheReadTokens != tc.wantRead {
+				t.Errorf("CacheReadTokens = %d, want %d", ct.CacheReadTokens, tc.wantRead)
+			}
+			if ct.CacheCreationTokens != 0 {
+				t.Errorf("CacheCreationTokens = %d, want 0", ct.CacheCreationTokens)
+			}
+		})
+	}
+}
+
+func TestExtractStreamingCacheTokens_GeminiOAI_Variants(t *testing.T) {
+	tests := []struct {
+		name     string
+		stream   string
+		wantRead int64
+	}{
+		{
+			name: "SSE prompt_tokens_details.cached_tokens",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}
+data: [DONE]
+`,
+			wantRead: 4096,
+		},
+		{
+			name: "SSE extra_content.google.cached_content_token_count",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"extra_content":{"google":{"cached_content_token_count":3072}}}}
+data: [DONE]
+`,
+			wantRead: 3072,
+		},
+		{
+			name: "SSE extra_content.google.cachedContentTokenCount",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"extra_content":{"google":{"cachedContentTokenCount":3000}}}}
+data: [DONE]
+`,
+			wantRead: 3000,
+		},
+		{
+			name: "SSE usage.cached_content_token_count",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"cached_content_token_count":1536}}
+data: [DONE]
+`,
+			wantRead: 1536,
+		},
+		{
+			name: "SSE usage.cachedContentTokenCount",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"cachedContentTokenCount":1400}}
+data: [DONE]
+`,
+			wantRead: 1400,
+		},
+		{
+			name: "SSE top-level usageMetadata.cachedContentTokenCount",
+			stream: `data: {"choices":[{"delta":{"content":"hi"}}]}
+data: {"choices":[],"usage":{"prompt_tokens":5000},"usageMetadata":{"cachedContentTokenCount":1024}}
+data: [DONE]
+`,
+			wantRead: 1024,
+		},
+		{
+			name:     "non-SSE JSON array fallback via extractGoogleStreamingMetaField",
+			stream:   `[{"choices":[{"delta":{"content":"hi"}}]},{"usageMetadata":{"promptTokenCount":5000,"cachedContentTokenCount":2048}}]`,
+			wantRead: 2048,
+		},
+		{
+			name: "preserves positive cached_tokens across trailing chunks without usage or details",
+			stream: `data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4096}}}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":20}}
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+data: [DONE]
+`,
+			wantRead: 4096,
+		},
+		{
+			name: "preserves positive extra_content count across trailing zero chunk",
+			stream: `data: {"choices":[],"usage":{"prompt_tokens":5000,"extra_content":{"google":{"cached_content_token_count":3072}}}}
+data: {"choices":[],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":0}}}
+data: [DONE]
+`,
+			wantRead: 3072,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := extractStreamingCacheTokens("gemini-oai", []byte(tc.stream))
+			if ct.CacheReadTokens != tc.wantRead {
+				t.Errorf("CacheReadTokens = %d, want %d", ct.CacheReadTokens, tc.wantRead)
+			}
+			if ct.CacheCreationTokens != 0 {
+				t.Errorf("CacheCreationTokens = %d, want 0", ct.CacheCreationTokens)
+			}
+		})
+	}
+
+	// openai streaming must not extract Gemini-specific keys.
+	for _, stream := range []string{
+		"data: {\"usage\":{\"extra_content\":{\"google\":{\"cached_content_token_count\":3072}}}}\ndata: [DONE]\n",
+		"data: {\"usage\":{\"cached_content_token_count\":1536}}\ndata: [DONE]\n",
+		"data: {\"usage\":{\"cachedContentTokenCount\":1400}}\ndata: [DONE]\n",
+		"data: {\"usageMetadata\":{\"cachedContentTokenCount\":1024}}\ndata: [DONE]\n",
+	} {
+		ct := extractStreamingCacheTokens("openai", []byte(stream))
+		if ct.CacheReadTokens != 0 || ct.CacheCreationTokens != 0 {
+			t.Errorf("openai streaming should ignore non-OpenAI cache keys, got read=%d creation=%d",
+				ct.CacheReadTokens, ct.CacheCreationTokens)
+		}
 	}
 }
 

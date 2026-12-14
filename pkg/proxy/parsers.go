@@ -621,7 +621,7 @@ func extractCacheTokens(provider string, body []byte) CacheTokens {
 			}
 		}
 
-	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+	case "openai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
 		// OpenAI reports cached tokens inside usage.prompt_tokens_details.cached_tokens
 		if usage, ok := resp["usage"].(map[string]interface{}); ok {
 			if details, ok := usage["prompt_tokens_details"].(map[string]interface{}); ok {
@@ -630,6 +630,9 @@ func extractCacheTokens(provider string, body []byte) CacheTokens {
 				}
 			}
 		}
+
+	case "gemini-oai":
+		return extractGeminiOAICacheFromMap(resp)
 
 	case "google", "gemini-vertex":
 		// Google reports cached tokens in usageMetadata.cachedContentTokenCount
@@ -649,14 +652,76 @@ func extractStreamingCacheTokens(provider string, data []byte) CacheTokens {
 	case "anthropic", "anthropic-direct", "anthropic-vertex", "anthropic-bedrock":
 		return extractAnthropicStreamingCache(data)
 
-	case "openai", "gemini-oai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
+	case "openai", "mistral", "deepseek", "deepseek-v3", "qwen", "zai", "meta", "xai":
 		return extractOpenAIStreamingCache(data)
+
+	case "gemini-oai":
+		return extractGeminiOAIStreamingCache(data)
 
 	case "google", "gemini-vertex":
 		return extractGoogleStreamingCache(data)
 	}
 
 	return CacheTokens{}
+}
+
+// extractGeminiOAICacheFromMap extracts cached read tokens from a decoded
+// Gemini OpenAI-compat response or SSE chunk map. Checks standard OpenAI
+// prompt_tokens_details.cached_tokens first, then falls back to Vertex
+// OpenAI-compat and Google usageMetadata keys.
+func extractGeminiOAICacheFromMap(m map[string]interface{}) CacheTokens {
+	if m == nil {
+		return CacheTokens{}
+	}
+	if usage, ok := m["usage"].(map[string]interface{}); ok {
+		if details, ok := usage["prompt_tokens_details"].(map[string]interface{}); ok {
+			if v := toInt64(details["cached_tokens"]); v > 0 {
+				return CacheTokens{CacheReadTokens: v}
+			}
+		}
+		if extra, ok := usage["extra_content"].(map[string]interface{}); ok {
+			if googleExtra, ok := extra["google"].(map[string]interface{}); ok {
+				for _, key := range []string{"cached_content_token_count", "cachedContentTokenCount"} {
+					if v := toInt64(googleExtra[key]); v > 0 {
+						return CacheTokens{CacheReadTokens: v}
+					}
+				}
+			}
+		}
+		for _, key := range []string{"cached_content_token_count", "cachedContentTokenCount"} {
+			if v := toInt64(usage[key]); v > 0 {
+				return CacheTokens{CacheReadTokens: v}
+			}
+		}
+	}
+	if meta, ok := m["usageMetadata"].(map[string]interface{}); ok {
+		if v := toInt64(meta["cachedContentTokenCount"]); v > 0 {
+			return CacheTokens{CacheReadTokens: v}
+		}
+	}
+	return CacheTokens{}
+}
+
+func extractSSECacheTokens(data []byte, extractChunk func(map[string]interface{}) int64) CacheTokens {
+	var ct CacheTokens
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk map[string]interface{}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil || chunk == nil {
+			continue
+		}
+		if v := extractChunk(chunk); v > 0 {
+			ct.CacheReadTokens = v
+		}
+	}
+	return ct
 }
 
 func extractAnthropicStreamingCache(data []byte) CacheTokens {
@@ -699,25 +764,25 @@ func extractAnthropicStreamingCache(data []byte) CacheTokens {
 }
 
 func extractOpenAIStreamingCache(data []byte) CacheTokens {
-	var ct CacheTokens
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		payload := strings.TrimPrefix(line, "data: ")
-		if payload == "[DONE]" {
-			continue
-		}
-		var chunk map[string]interface{}
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue
-		}
+	return extractSSECacheTokens(data, func(chunk map[string]interface{}) int64 {
 		// OpenAI includes usage in the final chunk when stream_options.include_usage is set.
+		// Preserve the last positive count so a trailing zero-usage chunk does not overwrite it.
 		if usage, ok := chunk["usage"].(map[string]interface{}); ok {
 			if details, ok := usage["prompt_tokens_details"].(map[string]interface{}); ok {
-				ct.CacheReadTokens = toInt64(details["cached_tokens"])
+				return toInt64(details["cached_tokens"])
 			}
+		}
+		return 0
+	})
+}
+
+func extractGeminiOAIStreamingCache(data []byte) CacheTokens {
+	ct := extractSSECacheTokens(data, func(chunk map[string]interface{}) int64 {
+		return extractGeminiOAICacheFromMap(chunk).CacheReadTokens
+	})
+	if ct.CacheReadTokens == 0 {
+		if v := extractGoogleStreamingMetaField(data, "cachedContentTokenCount"); v > 0 {
+			ct.CacheReadTokens = v
 		}
 	}
 	return ct

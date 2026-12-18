@@ -199,7 +199,8 @@ type Config struct {
 
 // CatalogConfig holds model catalog configuration.
 type CatalogConfig struct {
-	Backend   string                 `yaml:"backend"` // "config" (default), "firestore", "postgres"
+	Backend   string                 `yaml:"backend"`   // "config" (default), "firestore", "postgres"
+	SeedFile  string                 `yaml:"seed_file"` // Optional YAML/JSON catalog seed file synced on startup & refresh
 	Firestore FirestoreCatalogConfig `yaml:"firestore"`
 	Postgres  PostgresCatalogConfig  `yaml:"postgres"`
 }
@@ -679,6 +680,19 @@ func main() {
 		}
 	}()
 	slog.Info("catalog store initialized", "backend", catalogStore.Source(), "writable", catalogStore.Writable())
+
+	var lastSeedHash string
+	if catalogStore.Writable() && cfg.Catalog.SeedFile != "" {
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		h, n, err := syncCatalogSeedFile(seedCtx, catalogStore, cfg.Catalog.SeedFile, "")
+		seedCancel()
+		if err != nil {
+			slog.Error("failed to seed catalog from file", "path", cfg.Catalog.SeedFile, "error", err)
+		} else {
+			lastSeedHash = h
+			slog.Info("catalog seeded from file", "path", cfg.Catalog.SeedFile, "entries", n)
+		}
+	}
 
 	// If the catalog is backed by a real store (not config), load entries into Calculator.
 	var initialCatalogEntries []catalog.Entry
@@ -1339,8 +1353,18 @@ func main() {
 					for {
 						select {
 						case <-ticker.C:
-							ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-							entries, err := catalogStore.List(ctx, false)
+							rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							if catalogStore.Writable() && cfg.Catalog.SeedFile != "" {
+								if h, n, err := syncCatalogSeedFile(rCtx, catalogStore, cfg.Catalog.SeedFile, lastSeedHash); err != nil {
+									slog.Error("failed to re-seed catalog from file", "path", cfg.Catalog.SeedFile, "error", err)
+								} else {
+									lastSeedHash = h
+									if n > 0 {
+										slog.Info("catalog re-seeded from updated file", "path", cfg.Catalog.SeedFile, "entries", n)
+									}
+								}
+							}
+							entries, err := catalogStore.List(rCtx, false)
 							cancel()
 							if err != nil {
 								slog.Warn("catalog refresh failed", "error", err)
@@ -2056,6 +2080,9 @@ func parseConfig(data []byte) (*Config, error) {
 	if cfg.Catalog.Backend == "" {
 		cfg.Catalog.Backend = "config"
 	}
+	if env := strings.TrimSpace(os.Getenv("CANDELA_CATALOG_SEED_FILE")); env != "" {
+		cfg.Catalog.SeedFile = env
+	}
 	if cfg.Catalog.Backend == "postgres" && cfg.Catalog.Postgres.DSN == "" {
 		cfg.Catalog.Postgres.DSN = cfg.Storage.Postgres.DSN
 	}
@@ -2324,6 +2351,7 @@ func logEffectiveConfig(cfg *Config) {
 		"proxy.vertex_ai.flex_paygo_sas", len(cfg.Proxy.VertexAI.FlexPayGoServiceAccounts),
 		"service_accounts.strict_budget", cfg.ServiceAccounts.StrictBudget,
 		"catalog.backend", cfg.Catalog.Backend,
+		"catalog.seed_file", cfg.Catalog.SeedFile,
 		"auth.mode", authMode,
 		"auth.bff_enabled", cfg.Auth.BFF.Enabled,
 		"auth.auto_provision_users", cfg.Auth.AutoProvisionUsers,

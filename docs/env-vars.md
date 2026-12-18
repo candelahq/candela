@@ -46,7 +46,8 @@ These are used by the container entrypoint (`deploy/entrypoint.sh`) to generate 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CANDELA_CONFIG` | `config.yaml` | Path to the config file. In containers, set to `/etc/candela/config.yaml` by the entrypoint. |
-| `CANDELA_CATALOG_BACKEND` | `config` | Catalog backend: `config` (built-in defaults) or `firestore` (dynamic model management) |
+| `CANDELA_CATALOG_BACKEND` | `config` | Catalog backend: `config` (built-in defaults), `firestore`, or `postgres` (dynamic model management) |
+| `CANDELA_CATALOG_SEED_FILE` | _(empty)_ | Path to a declarative YAML/JSON model catalog file (`catalog.seed_file`) for writable backends (`postgres`, `firestore`). Seeded on startup and live-reconciled every 60s when the file's SHA-256 hash changes. Server images also bundle `/usr/local/bin/seed-catalog` for standalone `--dry-run` / `--merge` runs. |
 | `CANDELA_BUDGET_TIMEZONE` | _(empty / UTC)_ | Budget period timezone (IANA name, e.g. `America/New_York`). Controls when daily/weekly/monthly budgets roll over. |
 
 ---

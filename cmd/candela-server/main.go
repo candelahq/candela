@@ -686,10 +686,10 @@ func main() {
 		seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		h, n, err := syncCatalogSeedFile(seedCtx, catalogStore, cfg.Catalog.SeedFile, "")
 		seedCancel()
+		lastSeedHash = nextSeedHash(lastSeedHash, h, n, err)
 		if err != nil {
-			slog.Error("failed to seed catalog from file", "path", cfg.Catalog.SeedFile, "error", err)
+			slog.Error("failed to seed catalog from file", "path", cfg.Catalog.SeedFile, "seeded", n, "error", err)
 		} else {
-			lastSeedHash = h
 			slog.Info("catalog seeded from file", "path", cfg.Catalog.SeedFile, "entries", n)
 		}
 	}
@@ -755,6 +755,7 @@ func main() {
 
 	var spendOB storage.SpendOutbox
 	var llmProxy *proxy.Proxy
+	var buildCompatModels func([]catalog.Entry) []proxy.CompatModel
 
 	// Register ConnectRPC service handlers.
 
@@ -1272,7 +1273,7 @@ func main() {
 			// (e.g. "claude-sonnet-4") and dated variants ("claude-sonnet-4-20250514")
 			// that resolve to the same underlying model. Keep all of them — the
 			// compat layer's prefix-based alias resolution handles short→long mapping.
-			buildCompatModels := func(entries []catalog.Entry) []proxy.CompatModel {
+			buildCompatModels = func(entries []catalog.Entry) []proxy.CompatModel {
 				providerModelIDs := make(map[string]string, len(entries))
 				for _, e := range entries {
 					if e.ProviderModelID != "" && e.ProviderModelID != e.ModelID {
@@ -1341,48 +1342,6 @@ func main() {
 				slog.Info("📋 /v1/models endpoint registered", "models", len(compatModels))
 			}
 
-			// Periodic catalog refresh: when backed by Firestore (or any
-			// non-config store), reload the catalog every 60s and push
-			// updated models to the proxy.  This lets admins add/remove
-			// models in Firestore without restarting the server.
-			if catalogStore != nil && catalogStore.Source() != "config" {
-				catalogDone := make(chan struct{})
-				go func() {
-					ticker := time.NewTicker(60 * time.Second)
-					defer ticker.Stop()
-					for {
-						select {
-						case <-ticker.C:
-							rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-							if catalogStore.Writable() && cfg.Catalog.SeedFile != "" {
-								if h, n, err := syncCatalogSeedFile(rCtx, catalogStore, cfg.Catalog.SeedFile, lastSeedHash); err != nil {
-									slog.Error("failed to re-seed catalog from file", "path", cfg.Catalog.SeedFile, "error", err)
-								} else {
-									lastSeedHash = h
-									if n > 0 {
-										slog.Info("catalog re-seeded from updated file", "path", cfg.Catalog.SeedFile, "entries", n)
-									}
-								}
-							}
-							entries, err := catalogStore.List(rCtx, false)
-							cancel()
-							if err != nil {
-								slog.Warn("catalog refresh failed", "error", err)
-								continue
-							}
-							calc.LoadFromCatalog(entries)
-							refreshed := buildCompatModels(entries)
-							llmProxy.RefreshModels(refreshed)
-						case <-catalogDone:
-							return
-						}
-					}
-				}()
-				// Ensure the goroutine is stopped when the server exits.
-				defer close(catalogDone)
-				slog.Info("🔄 catalog refresh goroutine started", "interval", "60s")
-			}
-
 			var names []string
 			for _, p := range activeProviders {
 				names = append(names, "/proxy/"+p.Name+"/")
@@ -1392,6 +1351,40 @@ func main() {
 		} else {
 			slog.Warn("proxy enabled but no valid providers configured")
 		}
+	}
+
+	// Periodic catalog refresh & seed-file reconciliation: when backed by
+	// any non-config store (e.g. Firestore or Postgres), reload the catalog
+	// every 60s regardless of whether the LLM proxy is enabled so ingestion
+	// Calculator pricing and declarative seed files stay synchronized.
+	if catalogStore != nil && catalogStore.Source() != "config" {
+		catalogDone := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					lastSeedHash = reconcileAndRefreshCatalog(
+						context.Background(),
+						catalogStore,
+						cfg.Catalog.SeedFile,
+						lastSeedHash,
+						func(entries []catalog.Entry) {
+							calc.LoadFromCatalog(entries)
+							if llmProxy != nil && buildCompatModels != nil {
+								llmProxy.RefreshModels(buildCompatModels(entries))
+							}
+						},
+					)
+				case <-catalogDone:
+					return
+				}
+			}
+		}()
+		// Ensure the goroutine is stopped when the server exits.
+		defer close(catalogDone)
+		slog.Info("🔄 catalog refresh goroutine started", "interval", "60s")
 	}
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)

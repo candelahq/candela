@@ -139,9 +139,11 @@ catalog:
   backend: "config"
 
   # Optional declarative YAML/JSON catalog seed file for writable backends
-  # ("postgres" or "firestore"). Seeded at startup and reconciled every 60s
-  # whenever the file's SHA-256 digest changes (no-op when unchanged, preserving
-  # runtime edits until the mounted file updates).
+  # ("postgres" or "firestore"). Converged on process startup and reconciled
+  # every 60s whenever the file's SHA-256 digest changes on disk (no-op while
+  # unchanged, preserving runtime UI edits between restarts/file updates;
+  # omitted allowed_tenants and required_access fields preserve existing store
+  # policies).
   # Can be overridden with CANDELA_CATALOG_SEED_FILE env var.
   # seed_file: "/etc/candela/catalog/models.yaml"
 

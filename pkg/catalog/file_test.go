@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -54,6 +55,94 @@ func TestLoadFile_ValidYAMLIncludingGeminiHelium(t *testing.T) {
 	}
 	if opus.ProviderModelID != "claude-opus-5-5" || opus.Region != "global" {
 		t.Errorf("entries[1] routing mismatch: %+v", opus)
+	}
+}
+
+func TestParseBytes_AccessControlFieldsYAMLAndJSON(t *testing.T) {
+	yamlData := []byte(`models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    allowed_tenants:
+      - tenant-alpha
+      - tenant-beta
+    required_access:
+      - group:ml-platform
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 4.00
+    output_per_million: 20.00
+    allowed_tenants: []
+  - provider: openai
+    model: gpt-4.1
+    input_per_million: 2.00
+    output_per_million: 8.00
+`)
+
+	entries, err := ParseBytes(yamlData, "yaml")
+	if err != nil {
+		t.Fatalf("ParseBytes(yaml) failed: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("len(entries) = %d, want 3", len(entries))
+	}
+	if !reflect.DeepEqual(entries[0].AllowedTenants, []string{"tenant-alpha", "tenant-beta"}) {
+		t.Errorf("entries[0].AllowedTenants = %v, want [tenant-alpha tenant-beta]", entries[0].AllowedTenants)
+	}
+	if !reflect.DeepEqual(entries[0].RequiredAccess, []string{"group:ml-platform"}) {
+		t.Errorf("entries[0].RequiredAccess = %v, want [group:ml-platform]", entries[0].RequiredAccess)
+	}
+	if entries[1].AllowedTenants == nil || len(entries[1].AllowedTenants) != 0 {
+		t.Errorf("entries[1].AllowedTenants = %#v, want non-nil empty slice", entries[1].AllowedTenants)
+	}
+	if entries[2].AllowedTenants != nil || entries[2].RequiredAccess != nil {
+		t.Errorf("entries[2] omitted access fields should be nil, got AllowedTenants=%#v RequiredAccess=%#v",
+			entries[2].AllowedTenants, entries[2].RequiredAccess)
+	}
+
+	parsedMeta, err := ParseBytesWithMeta(yamlData, ".yaml")
+	if err != nil {
+		t.Fatalf("ParseBytesWithMeta(.yaml) failed: %v", err)
+	}
+	if !parsedMeta[0].HasAllowedTenants || !parsedMeta[0].HasRequiredAccess {
+		t.Errorf("parsedMeta[0] presence = (%v, %v), want (true, true)",
+			parsedMeta[0].HasAllowedTenants, parsedMeta[0].HasRequiredAccess)
+	}
+	if !parsedMeta[1].HasAllowedTenants || parsedMeta[1].HasRequiredAccess {
+		t.Errorf("parsedMeta[1] presence = (%v, %v), want (true, false)",
+			parsedMeta[1].HasAllowedTenants, parsedMeta[1].HasRequiredAccess)
+	}
+	if parsedMeta[2].HasAllowedTenants || parsedMeta[2].HasRequiredAccess {
+		t.Errorf("parsedMeta[2] presence = (%v, %v), want (false, false)",
+			parsedMeta[2].HasAllowedTenants, parsedMeta[2].HasRequiredAccess)
+	}
+
+	jsonData := []byte(`{
+  "models": [
+    {
+      "provider": "google",
+      "model": "gemini-helium",
+      "input_per_million": 1.5,
+      "output_per_million": 7.5,
+      "allowed_tenants": ["tenant-json"],
+      "required_access": []
+    }
+  ]
+}`)
+	jsonMeta, err := ParseBytesWithMeta(jsonData, ".json")
+	if err != nil {
+		t.Fatalf("ParseBytesWithMeta(.json) failed: %v", err)
+	}
+	if !jsonMeta[0].HasAllowedTenants || !jsonMeta[0].HasRequiredAccess {
+		t.Errorf("jsonMeta[0] presence = (%v, %v), want (true, true)",
+			jsonMeta[0].HasAllowedTenants, jsonMeta[0].HasRequiredAccess)
+	}
+	if !reflect.DeepEqual(jsonMeta[0].Entry.AllowedTenants, []string{"tenant-json"}) {
+		t.Errorf("jsonMeta[0].Entry.AllowedTenants = %v, want [tenant-json]", jsonMeta[0].Entry.AllowedTenants)
+	}
+	if jsonMeta[0].Entry.RequiredAccess == nil || len(jsonMeta[0].Entry.RequiredAccess) != 0 {
+		t.Errorf("jsonMeta[0].Entry.RequiredAccess = %#v, want non-nil empty slice", jsonMeta[0].Entry.RequiredAccess)
 	}
 }
 

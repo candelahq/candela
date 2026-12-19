@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,16 +13,19 @@ import (
 )
 
 // memCatalogStore is an in-memory writable ModelCatalogStore that records
-// the exact order of Update calls for deterministic deadlock-avoidance tests.
+// the exact order of Update calls for deterministic deadlock-avoidance tests
+// and supports injecting per-key Update failures.
 type memCatalogStore struct {
 	mu          sync.Mutex
 	entries     map[string]catalog.Entry
 	updateOrder []string
+	failOnKey   map[string]error
 }
 
 func newMemCatalogStore() *memCatalogStore {
 	return &memCatalogStore{
-		entries: make(map[string]catalog.Entry),
+		entries:   make(map[string]catalog.Entry),
+		failOnKey: make(map[string]error),
 	}
 }
 
@@ -37,7 +41,8 @@ func (m *memCatalogStore) List(_ context.Context, includeDisabled bool) ([]catal
 		if !includeDisabled && !e.Enabled {
 			continue
 		}
-		out = append(out, e)
+		cp := e.Clone()
+		out = append(out, *cp)
 	}
 	return out, nil
 }
@@ -49,15 +54,17 @@ func (m *memCatalogStore) Get(_ context.Context, provider, modelID string) (*cat
 	if !ok {
 		return nil, catalog.ErrNotFound
 	}
-	cp := e
-	return &cp, nil
+	return e.Clone(), nil
 }
 
 func (m *memCatalogStore) Update(_ context.Context, entry catalog.Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := m.key(entry.Provider, entry.ModelID)
-	m.entries[k] = entry
+	if err, bad := m.failOnKey[k]; bad && err != nil {
+		return err
+	}
+	m.entries[k] = *entry.Clone()
 	m.updateOrder = append(m.updateOrder, k)
 	return nil
 }
@@ -183,6 +190,209 @@ func TestSyncCatalogSeedFile_InitialNoOpAndReseedOnModify(t *testing.T) {
 	}
 	if _, err := store.Get(ctx, "google", "gemini-4-neon"); err != nil {
 		t.Errorf("expected newly added google/gemini-4-neon in store: %v", err)
+	}
+}
+
+func TestSyncCatalogSeedFile_AccessControlPreservationAndExplicitOverride(t *testing.T) {
+	ctx := context.Background()
+	store := newMemCatalogStore()
+	seedPath := filepath.Join(t.TempDir(), "catalog.yaml")
+
+	// Pre-populate store with DB-configured access-control policies (including a disabled model).
+	if err := store.Update(ctx, catalog.Entry{
+		Provider:         "google",
+		ModelID:          "gemini-helium",
+		InputPerMillion:  1.00,
+		OutputPerMillion: 5.00,
+		Enabled:          false,
+		AllowedTenants:   []string{"tenant-db-1", "tenant-db-2"},
+		RequiredAccess:   []string{"role:db-admin"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(ctx, catalog.Entry{
+		Provider:         "anthropic",
+		ModelID:          "claude-opus-5.5",
+		InputPerMillion:  4.00,
+		OutputPerMillion: 20.00,
+		Enabled:          true,
+		AllowedTenants:   []string{"tenant-legacy"},
+		RequiredAccess:   []string{"role:legacy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1:
+	// - gemini-helium omits both allowed_tenants and required_access -> must preserve DB policies.
+	// - claude-opus-5.5 explicitly sets allowed_tenants: [] and required_access: ["role:new"] -> must overwrite both.
+	seedYAML := `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 4.50
+    output_per_million: 22.50
+    allowed_tenants: []
+    required_access:
+      - role:new
+`
+	if err := os.WriteFile(seedPath, []byte(seedYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hash1, seeded, err := syncCatalogSeedFile(ctx, store, seedPath, "")
+	if err != nil {
+		t.Fatalf("syncCatalogSeedFile failed: %v", err)
+	}
+	if seeded != 2 {
+		t.Fatalf("seeded = %d, want 2", seeded)
+	}
+
+	helium, err := store.Get(ctx, "google", "gemini-helium")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if helium.InputPerMillion != 1.50 || !helium.Enabled {
+		t.Errorf("expected gemini-helium pricing/enabled updated, got %+v", helium)
+	}
+	if !reflect.DeepEqual(helium.AllowedTenants, []string{"tenant-db-1", "tenant-db-2"}) {
+		t.Errorf("gemini-helium AllowedTenants = %v, want preserved [tenant-db-1 tenant-db-2]", helium.AllowedTenants)
+	}
+	if !reflect.DeepEqual(helium.RequiredAccess, []string{"role:db-admin"}) {
+		t.Errorf("gemini-helium RequiredAccess = %v, want preserved [role:db-admin]", helium.RequiredAccess)
+	}
+
+	opus, err := store.Get(ctx, "anthropic", "claude-opus-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opus.AllowedTenants) != 0 {
+		t.Errorf("claude-opus-5.5 AllowedTenants = %v, want empty slice from explicit []", opus.AllowedTenants)
+	}
+	if !reflect.DeepEqual(opus.RequiredAccess, []string{"role:new"}) {
+		t.Errorf("claude-opus-5.5 RequiredAccess = %v, want [role:new]", opus.RequiredAccess)
+	}
+
+	// Pass 2: explicitly set allowed_tenants on gemini-helium while keeping required_access omitted.
+	seedYAML2 := `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    allowed_tenants:
+      - tenant-gitops
+`
+	if err := os.WriteFile(seedPath, []byte(seedYAML2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := syncCatalogSeedFile(ctx, store, seedPath, hash1); err != nil {
+		t.Fatalf("second syncCatalogSeedFile failed: %v", err)
+	}
+	helium2, err := store.Get(ctx, "google", "gemini-helium")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(helium2.AllowedTenants, []string{"tenant-gitops"}) {
+		t.Errorf("gemini-helium AllowedTenants = %v, want [tenant-gitops]", helium2.AllowedTenants)
+	}
+	if !reflect.DeepEqual(helium2.RequiredAccess, []string{"role:db-admin"}) {
+		t.Errorf("gemini-helium RequiredAccess = %v, want preserved [role:db-admin]", helium2.RequiredAccess)
+	}
+}
+
+func TestReconcileAndRefreshCatalog_PartialFailureInvalidatesLastSeedHash(t *testing.T) {
+	ctx := context.Background()
+	store := newMemCatalogStore()
+	seedPath := filepath.Join(t.TempDir(), "catalog.yaml")
+
+	fileA := `models:
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 4.00
+    output_per_million: 20.00
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+`
+	if err := os.WriteFile(seedPath, []byte(fileA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var refreshed []catalog.Entry
+	lastHash := reconcileAndRefreshCatalog(ctx, store, seedPath, "", func(entries []catalog.Entry) {
+		refreshed = entries
+	})
+	if lastHash == "" {
+		t.Fatal("expected non-empty lastHash after clean initial seed")
+	}
+	if len(refreshed) != 2 {
+		t.Fatalf("len(refreshed) = %d, want 2", len(refreshed))
+	}
+
+	// Pre-write failure (seeded == 0 && err != nil): invalid YAML must NOT clobber lastHash.
+	if err := os.WriteFile(seedPath, []byte("models: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	afterZeroWriteFail := reconcileAndRefreshCatalog(ctx, store, seedPath, lastHash, nil)
+	if afterZeroWriteFail != lastHash {
+		t.Fatalf("pre-write failure changed lastHash: got %q, want preserved %q", afterZeroWriteFail, lastHash)
+	}
+
+	// Partial write failure (seeded > 0 && err != nil):
+	// Sorted order is anthropic/claude-opus-5.5 (succeeds, mutating price to 9.00)
+	// followed by google/gemini-helium (fails).
+	fileB := `models:
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 9.00
+    output_per_million: 45.00
+  - provider: google
+    model: gemini-helium
+    input_per_million: 2.50
+    output_per_million: 12.50
+`
+	if err := os.WriteFile(seedPath, []byte(fileB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store.failOnKey["google/gemini-helium"] = errors.New("simulated transient db error")
+
+	afterPartialFail := reconcileAndRefreshCatalog(ctx, store, seedPath, lastHash, nil)
+	if afterPartialFail != "" {
+		t.Fatalf("expected lastSeedHash invalidated to empty string after partial failure, got %q", afterPartialFail)
+	}
+
+	opusDirty, err := store.Get(ctx, "anthropic", "claude-opus-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opusDirty.InputPerMillion != 9.00 {
+		t.Fatalf("expected partial write to have updated claude-opus-5.5 to 9.00, got %f", opusDirty.InputPerMillion)
+	}
+
+	// Clear transient failure and roll file back to fileA: because lastSeedHash was
+	// invalidated, fileA MUST re-apply and restore claude-opus-5.5 back to 4.00.
+	delete(store.failOnKey, "google/gemini-helium")
+	if err := os.WriteFile(seedPath, []byte(fileA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	recoveredHash := reconcileAndRefreshCatalog(ctx, store, seedPath, afterPartialFail, func(entries []catalog.Entry) {
+		refreshed = entries
+	})
+	if recoveredHash != lastHash {
+		t.Errorf("recoveredHash = %q, want %q", recoveredHash, lastHash)
+	}
+
+	opusRestored, err := store.Get(ctx, "anthropic", "claude-opus-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opusRestored.InputPerMillion != 4.00 {
+		t.Errorf("rollback after partial failure did not re-apply: claude-opus-5.5 InputPerMillion = %f, want 4.00",
+			opusRestored.InputPerMillion)
 	}
 }
 

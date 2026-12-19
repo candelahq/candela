@@ -684,9 +684,9 @@ func main() {
 	var lastSeedHash string
 	if catalogStore.Writable() && cfg.Catalog.SeedFile != "" {
 		seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		h, n, err := syncCatalogSeedFile(seedCtx, catalogStore, cfg.Catalog.SeedFile, "")
+		h, n, attempted, err := syncCatalogSeedFile(seedCtx, catalogStore, cfg.Catalog.SeedFile, "")
 		seedCancel()
-		lastSeedHash = nextSeedHash(lastSeedHash, h, n, err)
+		lastSeedHash = nextSeedHash(lastSeedHash, h, attempted, err)
 		if err != nil {
 			slog.Error("failed to seed catalog from file", "path", cfg.Catalog.SeedFile, "seeded", n, "error", err)
 		} else {

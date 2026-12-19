@@ -54,3 +54,10 @@ type ModelCatalogStore interface {
 	// Writable reports whether this store supports Update/Delete.
 	Writable() bool
 }
+
+// PolicyPreservingStore is an optional extension implemented by writable
+// catalog stores that can preserve existing access-control lists atomically
+// at commit time when omitted from a declarative seed entry.
+type PolicyPreservingStore interface {
+	UpdatePreservingPolicy(ctx context.Context, entry Entry, preserveAllowedTenants, preserveRequiredAccess bool) error
+}

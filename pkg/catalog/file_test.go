@@ -220,6 +220,170 @@ func TestLoadFile_InvalidPrice(t *testing.T) {
     output_per_million: -0.01
 `,
 		},
+		{
+			name: "nan input price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: .nan
+    output_per_million: 7.50
+`,
+		},
+		{
+			name: "pos inf input price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: .inf
+    output_per_million: 7.50
+`,
+		},
+		{
+			name: "neg inf input price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: -.inf
+    output_per_million: 7.50
+`,
+		},
+		{
+			name: "nan output price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: .nan
+`,
+		},
+		{
+			name: "pos inf output price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: .inf
+`,
+		},
+		{
+			name: "neg inf output price",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: -.inf
+`,
+		},
+		{
+			name: "nan input_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    input_per_million_high: .nan
+`,
+		},
+		{
+			name: "pos inf input_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    input_per_million_high: .inf
+`,
+		},
+		{
+			name: "neg inf input_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    input_per_million_high: -.inf
+`,
+		},
+		{
+			name: "nan output_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    output_per_million_high: .nan
+`,
+		},
+		{
+			name: "pos inf output_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    output_per_million_high: .inf
+`,
+		},
+		{
+			name: "neg inf output_per_million_high",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    output_per_million_high: -.inf
+`,
+		},
+		{
+			name: "nan discount_percent",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    discount_percent: .nan
+`,
+		},
+		{
+			name: "pos inf discount_percent",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    discount_percent: .inf
+`,
+		},
+		{
+			name: "neg inf discount_percent",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    discount_percent: -.inf
+`,
+		},
+		{
+			name: "negative discount_percent",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    discount_percent: -1
+`,
+		},
+		{
+			name: "discount_percent above 100",
+			content: `models:
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    discount_percent: 100.1
+`,
+		},
 	}
 
 	for _, tc := range tests {

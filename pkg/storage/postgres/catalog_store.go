@@ -18,7 +18,10 @@ type CatalogStore struct {
 	pool *pgxpool.Pool
 }
 
-var _ catalog.ModelCatalogStore = (*CatalogStore)(nil)
+var (
+	_ catalog.ModelCatalogStore     = (*CatalogStore)(nil)
+	_ catalog.PolicyPreservingStore = (*CatalogStore)(nil)
+)
 
 // CatalogStore returns a catalog.ModelCatalogStore sharing this Store's pool.
 func (s *Store) CatalogStore() *CatalogStore {
@@ -133,6 +136,10 @@ func (c *CatalogStore) Get(ctx context.Context, provider, modelID string) (*cata
 }
 
 func (c *CatalogStore) Update(ctx context.Context, entry catalog.Entry) error {
+	return c.UpdatePreservingPolicy(ctx, entry, false, false)
+}
+
+func (c *CatalogStore) UpdatePreservingPolicy(ctx context.Context, entry catalog.Entry, preserveAllowedTenants, preserveRequiredAccess bool) error {
 	now := time.Now().UTC()
 	_, err := c.pool.Exec(ctx, `
 		INSERT INTO catalog_models (
@@ -157,11 +164,11 @@ func (c *CatalogStore) Update(ctx context.Context, entry catalog.Entry) error {
 			output_per_million_high = EXCLUDED.output_per_million_high,
 			tier_threshold_tokens = EXCLUDED.tier_threshold_tokens,
 			aliases = EXCLUDED.aliases,
-			allowed_tenants = EXCLUDED.allowed_tenants,
+			allowed_tenants = CASE WHEN $19 THEN catalog_models.allowed_tenants ELSE EXCLUDED.allowed_tenants END,
 			discount_percent = EXCLUDED.discount_percent,
 			provider_model_id = EXCLUDED.provider_model_id,
 			region = EXCLUDED.region,
-			required_access = EXCLUDED.required_access,
+			required_access = CASE WHEN $20 THEN catalog_models.required_access ELSE EXCLUDED.required_access END,
 			updated_at = EXCLUDED.updated_at
 	`,
 		entry.Provider,
@@ -182,6 +189,8 @@ func (c *CatalogStore) Update(ctx context.Context, entry catalog.Entry) error {
 		entry.Region,
 		marshalStringSliceJSON(entry.RequiredAccess),
 		now,
+		preserveAllowedTenants,
+		preserveRequiredAccess,
 	)
 	if err != nil {
 		return fmt.Errorf("postgres catalog: updating %s/%s: %w", entry.Provider, entry.ModelID, err)

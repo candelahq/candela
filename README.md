@@ -439,7 +439,8 @@ proxy:
   #       models: ["claude-sonnet-4-*"]
 
 catalog:
-  backend: "config"           # "config" (default) or "firestore"
+  backend: "config"           # "config" (default), "firestore", or "postgres" (env: CANDELA_CATALOG_BACKEND)
+  # seed_file: "/etc/candela/catalog/models.yaml"  # declarative YAML/JSON seed file (env: CANDELA_CATALOG_SEED_FILE)
 
 pricing:
   discount_percent: 0.0       # global discount (0.15 = 15% off)
@@ -461,6 +462,13 @@ worker:
   batch_size: 100
   flush_interval: "2s"
 ```
+
+### Declarative Catalog Seeding (`catalog.seed_file` / `CANDELA_CATALOG_SEED_FILE`)
+
+When `catalog.backend` is a writable store (`"postgres"` or `"firestore"`), setting `catalog.seed_file` (or `$CANDELA_CATALOG_SEED_FILE`) synchronizes a mounted YAML or JSON catalog file into the database:
+
+- **Startup convergence + 60-second SHA-256 reconciliation**: `candela-server` converges declared entries from `seed_file` on process startup (before loading `Calculator` pricing) and checks the file's SHA-256 hash every 60 seconds (whether the LLM proxy is enabled or running in ingestion-only mode). While a process is running and the file's SHA-256 hash on disk is unchanged, periodic reconciliation is a no-op—preserving runtime UI/API overrides between restarts and file edits (restarts and file changes re-converge declared fields from `seed_file`). When a seed entry omits `allowed_tenants` or `required_access`, existing store policies for those fields are preserved; explicitly declaring them (including `[]`) updates the store. Entries are sorted deterministically by `(provider, model)` to prevent PostgreSQL row-lock deadlocks across replicas.
+- **CLI / Job utility**: Production server images (`deploy/Dockerfile`) also include `/usr/local/bin/seed-catalog` (`cmd/seed-catalog`) for standalone `--dry-run`, `--merge`, and CI catalog validation.
 
 ---
 

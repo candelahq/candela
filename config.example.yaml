@@ -133,14 +133,28 @@ catalog:
   # Backend for the model catalog. Options:
   #   "config"    — Read-only, uses built-in defaults + pricing overrides below (default)
   #   "firestore" — Read/write, uses Firestore collection for dynamic model management
+  #   "postgres"  — Read/write, uses PostgreSQL model_catalog table
   #
   # Can be overridden with CANDELA_CATALOG_BACKEND env var.
   backend: "config"
+
+  # Optional declarative YAML/JSON catalog seed file for writable backends
+  # ("postgres" or "firestore"). Converged on process startup and reconciled
+  # every 60s whenever the file's SHA-256 digest changes on disk (no-op while
+  # unchanged, preserving runtime UI edits between restarts/file updates;
+  # omitted allowed_tenants and required_access fields preserve existing store
+  # policies).
+  # Can be overridden with CANDELA_CATALOG_SEED_FILE env var.
+  # seed_file: "/etc/candela/catalog/models.yaml"
 
   # Firestore-specific settings (only used when backend: "firestore")
   # firestore:
   #   collection: "model_catalog"    # Firestore collection name
   #   project_id: ""                 # GCP project (defaults to server's project_id)
+
+  # Postgres-specific settings (only used when backend: "postgres")
+  # postgres:
+  #   dsn: ""                        # Optional; defaults to storage.postgres.dsn / CANDELA_POSTGRES_DSN
 
 # Pricing overrides.
 # Built-in defaults cover all cloud models at list prices.

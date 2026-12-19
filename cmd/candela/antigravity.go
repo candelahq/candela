@@ -206,6 +206,7 @@ func defaultAntigravityModels(wireProtocol string) []string {
 		return []string{
 			"gemini-4-neon",
 			"gemini-4-carbon",
+			"gemini-helium",
 			"gemini-4-hydrogen",
 			"claude-opus-5.5",
 			"claude-sonnet-5.5",
@@ -219,6 +220,7 @@ func defaultAntigravityModels(wireProtocol string) []string {
 	return []string{
 		"gemini-4-neon",
 		"gemini-4-carbon",
+		"gemini-helium",
 		"gemini-4-hydrogen",
 		"gemini-3.8-flash",
 	}
@@ -278,7 +280,7 @@ func selectAntigravityTiers(models []string) (pro, flash, flashLite string) {
 		return ""
 	}
 	pro = pick([]string{"gemini-4-carbon", "gemini-4-neon", "claude-opus-5.5", "gemini-3.1-pro"})
-	flash = pick([]string{"gemini-4-hydrogen", "gemini-3.8-flash", "claude-sonnet-5.5", "gemini-2.5-flash"})
+	flash = pick([]string{"gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "claude-sonnet-5.5", "gemini-2.5-flash"})
 	flashLite = pick([]string{"gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "claude-haiku-5.5", "gemini-2.5-flash-lite"})
 	return pro, flash, flashLite
 }

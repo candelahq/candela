@@ -105,6 +105,7 @@ impl CostCalculator {
                 20.00,
             ),
         );
+        prices.insert("gemini-helium".into(), Pricing::flat(1.50, 7.50));
         // Gemini 3.1 (latest)
         prices.insert("gemini-3.1-pro".into(), Pricing::flat(2.00, 12.00));
         // Gemini 2.5
@@ -362,6 +363,14 @@ mod tests {
     }
 
     #[test]
+    fn gemini_helium_pricing() {
+        let calc = CostCalculator::new();
+        let cost = calc.calculate("google", "gemini-helium", 1_000_000, 1_000_000);
+        // 1M input @ $1.50/M + 1M output @ $7.50/M = $1.50 + $7.50 = $9.00
+        assert!((cost - 9.00).abs() < 0.001);
+    }
+
+    #[test]
     fn gemini_25_flash_pricing() {
         let calc = CostCalculator::new();
         let cost = calc.calculate("google", "gemini-2.5-flash", 1_000_000, 1_000_000);
@@ -399,6 +408,7 @@ mod tests {
         assert!(calc.has_pricing("gpt-4o"));
         assert!(calc.has_pricing("claude-opus-5.5"));
         assert!(calc.has_pricing("gemini-4-argon"));
+        assert!(calc.has_pricing("gemini-helium"));
         assert!(calc.has_pricing("gemini-2.5-flash"));
     }
 
@@ -416,6 +426,7 @@ mod tests {
     fn all_gemini_models_have_pricing() {
         let calc = CostCalculator::new();
         for model in &[
+            "gemini-helium",
             "gemini-3.1-pro",
             "gemini-2.5-pro",
             "gemini-2.5-flash",

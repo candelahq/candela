@@ -279,6 +279,7 @@ func TestDiscoverAntigravityModelsAndTiers(t *testing.T) {
 				{"id": "claude-sonnet-5.5", "owned_by": "anthropic"},
 				{"id": "gemini-4-neon", "owned_by": "gemini-oai"},
 				{"id": "gemini-4-carbon", "owned_by": "gemini-oai"},
+				{"id": "gemini-helium", "owned_by": "gemini-oai"},
 				{"id": "gemini-4-hydrogen", "owned_by": "gemini-oai"},
 				{"id": "gemini-3.1-flash-lite", "owned_by": "gemini-oai"},
 				{"id": "grok-4.6", "owned_by": "xai"}
@@ -292,18 +293,46 @@ func TestDiscoverAntigravityModelsAndTiers(t *testing.T) {
 	port, _ := strconv.Atoi(portStr)
 
 	genaiModels := discoverAntigravityModels(port, "genai")
-	if len(genaiModels) != 4 {
-		t.Fatalf("genaiModels = %v, want 4 gemini models", genaiModels)
+	if len(genaiModels) != 5 {
+		t.Fatalf("genaiModels = %v, want 5 gemini models", genaiModels)
+	}
+	foundHelium := false
+	for _, m := range genaiModels {
+		if m == "gemini-helium" {
+			foundHelium = true
+			break
+		}
+	}
+	if !foundHelium {
+		t.Errorf("expected gemini-helium in genaiModels, got %v", genaiModels)
 	}
 
 	openaiModels := discoverAntigravityModels(port, "openai")
-	if len(openaiModels) != 7 {
-		t.Fatalf("openaiModels = %v, want all 7 models", openaiModels)
+	if len(openaiModels) != 8 {
+		t.Fatalf("openaiModels = %v, want all 8 models", openaiModels)
 	}
 
 	pro, flash, flashLite := selectAntigravityTiers(openaiModels)
-	if pro != "gemini-4-carbon" || flash != "gemini-4-hydrogen" || flashLite != "gemini-3.1-flash-lite" {
-		t.Errorf("tiers = (%q, %q, %q), want (gemini-4-carbon, gemini-4-hydrogen, gemini-3.1-flash-lite)", pro, flash, flashLite)
+	if pro != "gemini-4-carbon" || flash != "gemini-helium" || flashLite != "gemini-3.1-flash-lite" {
+		t.Errorf("tiers = (%q, %q, %q), want (gemini-4-carbon, gemini-helium, gemini-3.1-flash-lite)", pro, flash, flashLite)
+	}
+
+	// When gemini-helium is not in the list, flash falls back to gemini-4-hydrogen.
+	_, fallbackFlash, _ := selectAntigravityTiers([]string{"gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.1-flash-lite"})
+	if fallbackFlash != "gemini-4-hydrogen" {
+		t.Errorf("fallback flash = %q, want gemini-4-hydrogen", fallbackFlash)
+	}
+
+	// Default model lists include gemini-helium right after gemini-4-carbon.
+	for _, proto := range []string{"genai", "openai"} {
+		defs := defaultAntigravityModels(proto)
+		if len(defs) < 4 || defs[1] != "gemini-4-carbon" || defs[2] != "gemini-helium" || defs[3] != "gemini-4-hydrogen" {
+			t.Errorf("defaultAntigravityModels(%q) = %v, want gemini-helium right after gemini-4-carbon", proto, defs)
+		}
+	}
+
+	if got := antigravityModelMaxOutputTokens("gemini-helium"); got != 0 {
+		t.Errorf("antigravityModelMaxOutputTokens(gemini-helium) = %d, want 0 (native Gemini)", got)
 	}
 
 	// Unreachable port falls back cleanly.

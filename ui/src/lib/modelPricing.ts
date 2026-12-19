@@ -49,6 +49,7 @@ const PRICING_MAP: Record<string, ModelPricing> = {
     fallbackInputPerMillion: 4.00,
     fallbackOutputPerMillion: 20.00,
   },
+  "gemini-helium":           { inputPerMillion: 1.50,  outputPerMillion: 7.50 },
   "gemini-3.5-flash":        { inputPerMillion: 1.50,  outputPerMillion: 9.00 },
   "gemini-3.1-pro":          { inputPerMillion: 2.00,  outputPerMillion: 12.00 },
   "gemini-3.1-flash":        { inputPerMillion: 0.50,  outputPerMillion: 3.00 },

@@ -32,6 +32,11 @@ type FirestoreStore struct {
 	collection string
 }
 
+var (
+	_ ModelCatalogStore     = (*FirestoreStore)(nil)
+	_ PolicyPreservingStore = (*FirestoreStore)(nil)
+)
+
 // NewFirestoreStore creates a Firestore-backed ModelCatalogStore.
 // If collection is empty, it defaults to "model_catalog".
 func NewFirestoreStore(client *firestore.Client, collection string) *FirestoreStore {
@@ -105,6 +110,47 @@ func (s *FirestoreStore) Update(ctx context.Context, entry Entry) error {
 	_, err := ref.Set(ctx, &fe)
 	if err != nil {
 		return fmt.Errorf("catalog: updating doc %s: %w", id, err)
+	}
+	return nil
+}
+
+// UpdatePreservingPolicy creates or updates an entry atomically inside a
+// Firestore transaction, preserving existing allowed_tenants and/or
+// required_access when the corresponding preserve flag is true.
+func (s *FirestoreStore) UpdatePreservingPolicy(ctx context.Context, entry Entry, preserveAllowedTenants, preserveRequiredAccess bool) error {
+	if !preserveAllowedTenants && !preserveRequiredAccess {
+		return s.Update(ctx, entry)
+	}
+
+	entry.UpdatedAt = time.Now()
+	id := docID(entry.Provider, entry.ModelID)
+	ref := s.client.Collection(s.collection).Doc(id)
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if err != nil && status.Code(err) != codes.NotFound {
+			return fmt.Errorf("catalog: getting doc %s in transaction: %w", id, err)
+		}
+		var fe firestoreEntry
+		fe.FromDomain(&entry)
+		if err == nil {
+			var existing firestoreEntry
+			if decErr := snap.DataTo(&existing); decErr != nil {
+				return fmt.Errorf("catalog: decoding doc %s: %w", id, decErr)
+			}
+			if preserveAllowedTenants {
+				fe.AllowedTenants = existing.AllowedTenants
+			}
+			if preserveRequiredAccess {
+				fe.RequiredAccess = existing.RequiredAccess
+			}
+		}
+		if err := tx.Set(ref, &fe); err != nil {
+			return fmt.Errorf("catalog: updating doc %s: %w", id, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("catalog: transactional update for doc %s: %w", id, err)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package catalog
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,8 +105,16 @@ func ParseBytesWithMeta(data []byte, ext string) ([]ParsedEntry, error) {
 		if m.Provider == "" || m.Model == "" {
 			return nil, fmt.Errorf("catalog file entry %d: provider and model are required", i)
 		}
-		if m.InputPerMillion <= 0 || m.OutputPerMillion < 0 {
-			return nil, fmt.Errorf("catalog file entry %d (%s/%s): input price must be > 0 and output price must be >= 0", i, m.Provider, m.Model)
+		if !(m.InputPerMillion > 0) || math.IsInf(m.InputPerMillion, 0) ||
+			!(m.OutputPerMillion >= 0) || math.IsInf(m.OutputPerMillion, 0) {
+			return nil, fmt.Errorf("catalog file entry %d (%s/%s): input price must be finite and > 0 and output price must be finite and >= 0", i, m.Provider, m.Model)
+		}
+		if !(m.InputPerMillionHigh >= 0) || math.IsInf(m.InputPerMillionHigh, 0) ||
+			!(m.OutputPerMillionHigh >= 0) || math.IsInf(m.OutputPerMillionHigh, 0) {
+			return nil, fmt.Errorf("catalog file entry %d (%s/%s): high-tier input and output prices must be finite and >= 0", i, m.Provider, m.Model)
+		}
+		if !(m.DiscountPercent >= 0 && m.DiscountPercent <= 100) || math.IsInf(m.DiscountPercent, 0) {
+			return nil, fmt.Errorf("catalog file entry %d (%s/%s): discount_percent must be finite and between 0 and 100", i, m.Provider, m.Model)
 		}
 
 		key := m.Provider + "/" + m.Model

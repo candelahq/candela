@@ -103,15 +103,15 @@ func TestSyncCatalogSeedFile_InitialNoOpAndReseedOnModify(t *testing.T) {
 	}
 
 	// 1. Initial seed on empty store.
-	hash1, seeded, err := syncCatalogSeedFile(ctx, store, seedPath, "")
+	hash1, seeded, attempted, err := syncCatalogSeedFile(ctx, store, seedPath, "")
 	if err != nil {
 		t.Fatalf("initial syncCatalogSeedFile failed: %v", err)
 	}
 	if hash1 == "" {
 		t.Fatal("expected non-empty SHA-256 hash")
 	}
-	if seeded != 2 {
-		t.Fatalf("seeded = %d, want 2", seeded)
+	if seeded != 2 || attempted != 2 {
+		t.Fatalf("seeded = %d, attempted = %d, want 2, 2", seeded, attempted)
 	}
 
 	helium, err := store.Get(ctx, "google", "gemini-helium")
@@ -130,15 +130,15 @@ func TestSyncCatalogSeedFile_InitialNoOpAndReseedOnModify(t *testing.T) {
 	}
 	updatesBeforeNoOp := len(store.updateOrder)
 
-	hash2, seeded2, err := syncCatalogSeedFile(ctx, store, seedPath, hash1)
+	hash2, seeded2, attempted2, err := syncCatalogSeedFile(ctx, store, seedPath, hash1)
 	if err != nil {
 		t.Fatalf("no-op syncCatalogSeedFile failed: %v", err)
 	}
 	if hash2 != hash1 {
 		t.Errorf("hash2 = %q, want %q", hash2, hash1)
 	}
-	if seeded2 != 0 {
-		t.Errorf("seeded2 = %d, want 0 on unchanged hash", seeded2)
+	if seeded2 != 0 || attempted2 != 0 {
+		t.Errorf("seeded2 = %d, attempted2 = %d, want 0, 0 on unchanged hash", seeded2, attempted2)
 	}
 	if len(store.updateOrder) != updatesBeforeNoOp {
 		t.Errorf("expected no store.Update calls when file hash is unchanged")
@@ -170,15 +170,15 @@ func TestSyncCatalogSeedFile_InitialNoOpAndReseedOnModify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hash3, seeded3, err := syncCatalogSeedFile(ctx, store, seedPath, hash2)
+	hash3, seeded3, attempted3, err := syncCatalogSeedFile(ctx, store, seedPath, hash2)
 	if err != nil {
 		t.Fatalf("re-seed syncCatalogSeedFile failed: %v", err)
 	}
 	if hash3 == hash2 {
 		t.Error("expected new SHA-256 hash after file modification")
 	}
-	if seeded3 != 3 {
-		t.Errorf("seeded3 = %d, want 3", seeded3)
+	if seeded3 != 3 || attempted3 != 3 {
+		t.Errorf("seeded3 = %d, attempted3 = %d, want 3, 3", seeded3, attempted3)
 	}
 
 	reseededHelium, err := store.Get(ctx, "google", "gemini-helium")
@@ -242,7 +242,7 @@ func TestSyncCatalogSeedFile_AccessControlPreservationAndExplicitOverride(t *tes
 		t.Fatal(err)
 	}
 
-	hash1, seeded, err := syncCatalogSeedFile(ctx, store, seedPath, "")
+	hash1, seeded, _, err := syncCatalogSeedFile(ctx, store, seedPath, "")
 	if err != nil {
 		t.Fatalf("syncCatalogSeedFile failed: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestSyncCatalogSeedFile_AccessControlPreservationAndExplicitOverride(t *tes
 	if err := os.WriteFile(seedPath, []byte(seedYAML2), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := syncCatalogSeedFile(ctx, store, seedPath, hash1); err != nil {
+	if _, _, _, err := syncCatalogSeedFile(ctx, store, seedPath, hash1); err != nil {
 		t.Fatalf("second syncCatalogSeedFile failed: %v", err)
 	}
 	helium2, err := store.Get(ctx, "google", "gemini-helium")
@@ -428,7 +428,7 @@ func TestSyncCatalogSeedFile_DeterministicSortOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, seeded, err := syncCatalogSeedFile(ctx, store, seedPath, ""); err != nil {
+	if _, seeded, _, err := syncCatalogSeedFile(ctx, store, seedPath, ""); err != nil {
 		t.Fatalf("syncCatalogSeedFile failed: %v", err)
 	} else if seeded != 5 {
 		t.Fatalf("seeded = %d, want 5", seeded)
@@ -443,6 +443,248 @@ func TestSyncCatalogSeedFile_DeterministicSortOrder(t *testing.T) {
 	}
 	if !reflect.DeepEqual(store.updateOrder, wantOrder) {
 		t.Errorf("updateOrder = %v, want %v", store.updateOrder, wantOrder)
+	}
+}
+
+func TestNextSeedHash(t *testing.T) {
+	tests := []struct {
+		name      string
+		prevHash  string
+		newHash   string
+		attempted int
+		err       error
+		want      string
+	}{
+		{
+			name:      "success records new hash",
+			prevHash:  "prev",
+			newHash:   "new",
+			attempted: 2,
+			err:       nil,
+			want:      "new",
+		},
+		{
+			name:      "pre-write failure preserves prevHash",
+			prevHash:  "prev",
+			newHash:   "new",
+			attempted: 0,
+			err:       errors.New("parse error"),
+			want:      "prev",
+		},
+		{
+			name:      "first write attempt failure clears hash",
+			prevHash:  "prev",
+			newHash:   "new",
+			attempted: 1,
+			err:       errors.New("timeout after possible commit"),
+			want:      "",
+		},
+		{
+			name:      "subsequent write failure clears hash",
+			prevHash:  "prev",
+			newHash:   "new",
+			attempted: 3,
+			err:       errors.New("db error"),
+			want:      "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nextSeedHash(tc.prevHash, tc.newHash, tc.attempted, tc.err)
+			if got != tc.want {
+				t.Errorf("nextSeedHash(%q, %q, %d, %v) = %q, want %q",
+					tc.prevHash, tc.newHash, tc.attempted, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileAndRefreshCatalog_FirstWriteAttemptFailureClearsLastSeedHash(t *testing.T) {
+	ctx := context.Background()
+	store := newMemCatalogStore()
+	seedPath := filepath.Join(t.TempDir(), "catalog.yaml")
+
+	fileA := `models:
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 4.00
+    output_per_million: 20.00
+`
+	if err := os.WriteFile(seedPath, []byte(fileA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	initialHash := reconcileAndRefreshCatalog(ctx, store, seedPath, "", nil)
+	if initialHash == "" {
+		t.Fatal("expected non-empty initialHash")
+	}
+
+	fileB := `models:
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 9.00
+    output_per_million: 45.00
+`
+	if err := os.WriteFile(seedPath, []byte(fileB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store.failOnKey["anthropic/claude-opus-5.5"] = errors.New("ambiguous commit timeout")
+
+	// Verify syncCatalogSeedFile reports seeded == 0 and attempted == 1.
+	_, seeded, attempted, err := syncCatalogSeedFile(ctx, store, seedPath, initialHash)
+	if err == nil {
+		t.Fatal("expected error when first update fails")
+	}
+	if seeded != 0 || attempted != 1 {
+		t.Fatalf("got seeded=%d attempted=%d, want seeded=0 attempted=1", seeded, attempted)
+	}
+
+	// Verify reconcileAndRefreshCatalog clears lastSeedHash to "".
+	afterFail := reconcileAndRefreshCatalog(ctx, store, seedPath, initialHash, nil)
+	if afterFail != "" {
+		t.Fatalf("expected lastSeedHash cleared to empty string after first write attempt failure, got %q", afterFail)
+	}
+}
+
+type policyCall struct {
+	entry                  catalog.Entry
+	preserveAllowedTenants bool
+	preserveRequiredAccess bool
+}
+
+type fakePolicyPreservingStore struct {
+	*memCatalogStore
+	listCalls   int
+	updateCalls int
+	policyCalls []policyCall
+}
+
+func (f *fakePolicyPreservingStore) List(ctx context.Context, includeDisabled bool) ([]catalog.Entry, error) {
+	f.listCalls++
+	return f.memCatalogStore.List(ctx, includeDisabled)
+}
+
+func (f *fakePolicyPreservingStore) Update(ctx context.Context, entry catalog.Entry) error {
+	f.updateCalls++
+	return f.memCatalogStore.Update(ctx, entry)
+}
+
+func (f *fakePolicyPreservingStore) UpdatePreservingPolicy(ctx context.Context, entry catalog.Entry, preserveAllowedTenants, preserveRequiredAccess bool) error {
+	f.policyCalls = append(f.policyCalls, policyCall{
+		entry:                  *entry.Clone(),
+		preserveAllowedTenants: preserveAllowedTenants,
+		preserveRequiredAccess: preserveRequiredAccess,
+	})
+	return f.memCatalogStore.Update(ctx, entry)
+}
+
+func TestSyncCatalogSeedFile_UsesPolicyPreservingStoreWithoutList(t *testing.T) {
+	ctx := context.Background()
+	store := &fakePolicyPreservingStore{memCatalogStore: newMemCatalogStore()}
+	seedPath := filepath.Join(t.TempDir(), "catalog.yaml")
+
+	seedYAML := `models:
+  - provider: anthropic
+    model: claude-opus-5.5
+    input_per_million: 4.00
+    output_per_million: 20.00
+  - provider: google
+    model: gemini-4-carbon
+    input_per_million: 4.00
+    output_per_million: 20.00
+    allowed_tenants: []
+  - provider: google
+    model: gemini-helium
+    input_per_million: 1.50
+    output_per_million: 7.50
+    allowed_tenants:
+      - tenant-a
+    required_access:
+      - role:admin
+  - provider: openai
+    model: gpt-4.1
+    input_per_million: 2.00
+    output_per_million: 8.00
+    required_access: []
+`
+	if err := os.WriteFile(seedPath, []byte(seedYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, seeded, attempted, err := syncCatalogSeedFile(ctx, store, seedPath, "")
+	if err != nil {
+		t.Fatalf("syncCatalogSeedFile failed: %v", err)
+	}
+	if seeded != 4 || attempted != 4 {
+		t.Fatalf("seeded = %d, attempted = %d, want 4, 4", seeded, attempted)
+	}
+	if store.listCalls != 0 {
+		t.Errorf("expected List not to be called for PolicyPreservingStore, got %d calls", store.listCalls)
+	}
+	if store.updateCalls != 0 {
+		t.Errorf("expected Update not to be called for PolicyPreservingStore, got %d calls", store.updateCalls)
+	}
+
+	type wantFlag struct {
+		key                    string
+		preserveAllowedTenants bool
+		preserveRequiredAccess bool
+		allowedTenants         []string
+		requiredAccess         []string
+	}
+	want := []wantFlag{
+		{
+			key:                    "anthropic/claude-opus-5.5",
+			preserveAllowedTenants: true,
+			preserveRequiredAccess: true,
+			allowedTenants:         nil,
+			requiredAccess:         nil,
+		},
+		{
+			key:                    "google/gemini-4-carbon",
+			preserveAllowedTenants: false,
+			preserveRequiredAccess: true,
+			allowedTenants:         []string{},
+			requiredAccess:         nil,
+		},
+		{
+			key:                    "google/gemini-helium",
+			preserveAllowedTenants: false,
+			preserveRequiredAccess: false,
+			allowedTenants:         []string{"tenant-a"},
+			requiredAccess:         []string{"role:admin"},
+		},
+		{
+			key:                    "openai/gpt-4.1",
+			preserveAllowedTenants: true,
+			preserveRequiredAccess: false,
+			allowedTenants:         nil,
+			requiredAccess:         []string{},
+		},
+	}
+
+	if len(store.policyCalls) != len(want) {
+		t.Fatalf("len(policyCalls) = %d, want %d", len(store.policyCalls), len(want))
+	}
+	for i, w := range want {
+		got := store.policyCalls[i]
+		gotKey := got.entry.Provider + "/" + got.entry.ModelID
+		if gotKey != w.key {
+			t.Errorf("call[%d] key = %q, want %q", i, gotKey, w.key)
+		}
+		if got.preserveAllowedTenants != w.preserveAllowedTenants || got.preserveRequiredAccess != w.preserveRequiredAccess {
+			t.Errorf("call[%d] (%s) preserve = (%v, %v), want (%v, %v)",
+				i, gotKey,
+				got.preserveAllowedTenants, got.preserveRequiredAccess,
+				w.preserveAllowedTenants, w.preserveRequiredAccess)
+		}
+		if !reflect.DeepEqual(got.entry.AllowedTenants, w.allowedTenants) {
+			t.Errorf("call[%d] (%s) AllowedTenants = %#v, want %#v", i, gotKey, got.entry.AllowedTenants, w.allowedTenants)
+		}
+		if !reflect.DeepEqual(got.entry.RequiredAccess, w.requiredAccess) {
+			t.Errorf("call[%d] (%s) RequiredAccess = %#v, want %#v", i, gotKey, got.entry.RequiredAccess, w.requiredAccess)
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,7 +121,7 @@ func TestOIDCLoginRefreshAndTokenTypeAutoSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat store: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("store mode = %o, want 0600", info.Mode().Perm())
 	}
 

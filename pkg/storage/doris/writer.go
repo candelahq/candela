@@ -19,10 +19,13 @@ import (
 )
 
 const (
-	defaultFlushInterval  = 15 * time.Second
-	defaultFlushRows      = 5000
-	defaultFlushBytes     = 8 * 1024 * 1024 // 8 MiB
-	defaultGroupCommit    = "async_mode"
+	defaultFlushInterval = 15 * time.Second
+	defaultFlushRows     = 5000
+	defaultFlushBytes    = 8 * 1024 * 1024 // 8 MiB
+	// Candela already coalesces batches client-side (15s / 5,000 rows / 8 MiB).
+	// Default to sync_mode to avoid Doris BE async WAL replay failures on complex
+	// MAP columns (e.g. labels) that stall ingestion with [E-217].
+	defaultGroupCommit    = "sync_mode"
 	defaultRequestTimeout = 30 * time.Second
 )
 
@@ -37,7 +40,7 @@ type WriterConfig struct {
 	FlushInterval        time.Duration `yaml:"flush_interval"`          // default: 15s
 	FlushRows            int           `yaml:"flush_rows"`              // default: 5000
 	FlushBytes           int           `yaml:"flush_bytes"`             // default: 8 MiB
-	GroupCommit          string        `yaml:"group_commit"`            // default: "async_mode"
+	GroupCommit          string        `yaml:"group_commit"`            // default: "sync_mode"
 	RequestTimeout       time.Duration `yaml:"request_timeout"`         // default: 30s
 }
 

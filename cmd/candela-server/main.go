@@ -2082,6 +2082,9 @@ func parseConfig(data []byte) (*Config, error) {
 	if env := os.Getenv("CANDELA_DORIS_ALLOWED_BE_HOST_PATTERN"); env != "" {
 		cfg.Storage.Doris.AllowedBEHostPattern = env
 	}
+	if env := strings.TrimSpace(os.Getenv("CANDELA_DORIS_GROUP_COMMIT")); env != "" {
+		cfg.Storage.Doris.GroupCommit = env
+	}
 	if env := os.Getenv("CANDELA_DORIS_HOT_WINDOW_DAYS"); env != "" {
 		if val, err := strconv.Atoi(env); err == nil && val > 0 {
 			cfg.Storage.Doris.HotWindowDays = val

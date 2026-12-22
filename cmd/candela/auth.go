@@ -4,23 +4,65 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/candelahq/candela/pkg/cloudauth"
 )
 
+type authFlags struct {
+	provider     string
+	remote       string
+	name         string
+	issuer       string
+	clientID     string
+	tokenType    string
+	redirectPort int
+	scopes       []string
+}
+
 // handleAuth dispatches auth subcommands.
 func handleAuth(args []string) {
 	sub := ""
-	providerName := ""
+	var flags authFlags
 
-	// Parse args: extract --provider flag and subcommand.
 	var remaining []string
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--provider" && i+1 < len(args):
-			providerName = args[i+1]
-			i++ // skip the value
+			flags.provider = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i++
+		case args[i] == "--remote" && i+1 < len(args):
+			flags.remote = strings.TrimSpace(args[i+1])
+			i++
+		case args[i] == "--name" && i+1 < len(args):
+			flags.name = strings.TrimSpace(args[i+1])
+			i++
+		case args[i] == "--issuer" && i+1 < len(args):
+			flags.issuer = strings.TrimSpace(args[i+1])
+			i++
+		case args[i] == "--client-id" && i+1 < len(args):
+			flags.clientID = strings.TrimSpace(args[i+1])
+			i++
+		case args[i] == "--token-type" && i+1 < len(args):
+			flags.tokenType = strings.TrimSpace(args[i+1])
+			i++
+		case args[i] == "--redirect-port" && i+1 < len(args):
+			p, err := strconv.Atoi(args[i+1])
+			if err != nil || p < 0 || p > 65535 {
+				_, _ = fmt.Fprintf(os.Stderr, "error: invalid --redirect-port %q\n", args[i+1])
+				os.Exit(1)
+			}
+			flags.redirectPort = p
+			i++
+		case args[i] == "--scopes" && i+1 < len(args):
+			for _, s := range strings.Split(args[i+1], ",") {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					flags.scopes = append(flags.scopes, trimmed)
+				}
+			}
+			i++
 		default:
 			remaining = append(remaining, args[i])
 		}
@@ -31,32 +73,75 @@ func handleAuth(args []string) {
 
 	switch sub {
 	case "login":
-		cmdAuthLogin(providerName)
+		cmdAuthLogin(flags)
 	case "status":
-		cmdAuthStatus(providerName)
+		cmdAuthStatus(flags)
 	case "token":
-		cmdAuthToken(providerName)
+		cmdAuthToken(flags)
+	case "logout":
+		cmdAuthLogout(flags)
 	default:
-		_, _ = fmt.Fprintf(os.Stderr, `candela auth — manage cloud credentials
+		_, _ = fmt.Fprintf(os.Stderr, `candela auth — manage Candela & cloud credentials
 
 Usage:
-  candela auth login                      Login (auto-detects or prompts for provider)
-  candela auth login --provider gcp       Login to GCP via browser
-  candela auth login --provider aws       Login to AWS (SSO or validates keys)
-  candela auth status                     Show credential status (all providers)
-  candela auth status --provider gcp      Show GCP credential status
-  candela auth token --provider gcp       Print a fresh GCP access token
-  candela auth token --provider aws       Print AWS session info
+  candela auth login                          Login (auto-detects candela/oidc/gcp/aws from config)
+  candela auth login --provider candela       Login via Candela server BFF (mints revocable CLI token)
+  candela auth login --provider oidc          Login via generic OIDC PKCE (uses oidc.* config or flags)
+  candela auth login --provider gcp           Login to GCP via browser
+  candela auth login --provider aws           Login to AWS (SSO or validates keys)
+  candela auth logout [--provider candela|oidc] [--remote URL]
+                                              Revoke and remove stored CLI/OIDC credentials
+  candela auth status                         Show credential status (CLI tokens, OIDC, cloud providers)
+  candela auth token [--provider candela|oidc|gcp|aws]
+                                              Print a fresh bearer token (for piping)
 
-If --provider is omitted for login, it is inferred from your config file.
-If no config exists, you'll be prompted to choose.
+Flags:
+  --remote URL           Remote Candela server URL (overrides config remote)
+  --name LABEL           Human-readable token label for --provider candela (default: cli@<hostname>)
+  --issuer URL           OIDC issuer URL for --provider oidc (overrides config oidc.issuer)
+  --client-id ID         OIDC client ID for --provider oidc (overrides config oidc.client_id)
+  --token-type TYPE      OIDC bearer token selection: auto (default), id_token, access_token
+  --redirect-port PORT   Loopback callback port for --provider oidc (default: 0 ephemeral)
+  --scopes s1,s2,...     Comma-separated OIDC scopes (default: openid,email,profile,offline_access)
 
-Available providers: %v
+Cloud providers: %v
 `, cloudauth.Names())
 		if sub != "" {
 			os.Exit(1)
 		}
 	}
+}
+
+func loadAuthConfig() *Config {
+	cfg, err := loadConfig("")
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if cfg == nil {
+		return &Config{}
+	}
+	return cfg
+}
+
+func mergeOIDCFlags(cfg *Config, flags authFlags) cloudauth.OIDCConfig {
+	oidcCfg := cfg.OIDC
+	if flags.issuer != "" {
+		oidcCfg.Issuer = flags.issuer
+	}
+	if flags.clientID != "" {
+		oidcCfg.ClientID = flags.clientID
+	}
+	if flags.tokenType != "" {
+		oidcCfg.TokenType = flags.tokenType
+	}
+	if flags.redirectPort > 0 {
+		oidcCfg.RedirectPort = flags.redirectPort
+	}
+	if len(flags.scopes) > 0 {
+		oidcCfg.Scopes = flags.scopes
+	}
+	return oidcCfg
 }
 
 // resolveProvider determines which cloud auth provider to use.
@@ -72,17 +157,11 @@ func resolveProvider(providerName string) cloudauth.Provider {
 		return p
 	}
 
-	// Try to infer from config file.
-	cfg, err := loadConfig("")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
+	cfg := loadAuthConfig()
 	inferred := inferAuthProviders(cfg)
 
 	switch len(inferred) {
 	case 0:
-		// No providers configured — prompt interactively.
 		return promptForProvider()
 	case 1:
 		p, err := cloudauth.Get(inferred[0])
@@ -92,18 +171,14 @@ func resolveProvider(providerName string) cloudauth.Provider {
 		}
 		return p
 	default:
-		// Multiple providers — prompt to choose.
 		return promptForProviderFrom(inferred)
 	}
 }
 
-// promptForProvider asks the user to select a cloud provider interactively.
 func promptForProvider() cloudauth.Provider {
-	names := cloudauth.Names()
-	return promptForProviderFrom(names)
+	return promptForProviderFrom(cloudauth.Names())
 }
 
-// promptForProviderFrom presents a numbered list and reads the user's choice.
 func promptForProviderFrom(names []string) cloudauth.Provider {
 	if len(names) == 0 {
 		_, _ = fmt.Fprintf(os.Stderr, "error: no cloud auth providers available\n")
@@ -128,7 +203,6 @@ func promptForProviderFrom(names []string) cloudauth.Provider {
 	var input string
 	_, _ = fmt.Scanln(&input)
 
-	// Default to first option.
 	choice := 0
 	if input != "" {
 		var n int
@@ -173,17 +247,130 @@ func inferAuthProviders(cfg *Config) []string {
 	return result
 }
 
-// cmdAuthLogin performs the interactive login flow via the provider.
-func cmdAuthLogin(providerName string) {
-	provider := resolveProvider(providerName)
-	ctx := context.Background()
+func inferDefaultLoginMode(cfg *Config, flags authFlags) string {
+	if flags.provider != "" {
+		return flags.provider
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+	if mode == "candela" || mode == "oidc" {
+		return mode
+	}
+	if mode == "gcp" {
+		return "gcp"
+	}
+	remote := cfg.Remote
+	if flags.remote != "" {
+		remote = flags.remote
+	}
+	if normalizeRemoteURL(remote) != "" && len(cfg.Providers) == 0 {
+		oidcCfg := mergeOIDCFlags(cfg, flags)
+		if oidcCfg.Issuer != "" && oidcCfg.ClientID != "" {
+			return "oidc"
+		}
+		if cfg.IAPServiceAccount == "" {
+			return "candela"
+		}
+	}
+	return ""
+}
+
+// cmdAuthLogin performs the interactive login flow via candela BFF, OIDC PKCE, or cloud provider.
+func cmdAuthLogin(flags authFlags) {
+	cfg := loadAuthConfig()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	switch inferDefaultLoginMode(cfg, flags) {
+	case "candela":
+		remote := cfg.Remote
+		if flags.remote != "" {
+			remote = flags.remote
+		}
+		cred, err := loginCandelaCLI(ctx, remote, flags.name, cliLoginOptions{})
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\n✅ Logged in to %s as %s\n", cred.Remote, cred.Email)
+		fmt.Printf("   Token: %s... (%s, expires %s)\n", cred.TokenPrefix, cred.Name, cred.ExpiresAt.Format(time.RFC3339))
+		if isProxyRunning() {
+			fmt.Println("   Tip: restart the local proxy if it was already running: candela restart")
+		}
+		return
+
+	case "oidc":
+		oidcCfg := mergeOIDCFlags(cfg, flags)
+		entry, err := cloudauth.OIDCLogin(ctx, oidcCfg)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		account := entry.Email
+		if account == "" {
+			account = entry.ClientID
+		}
+		fmt.Printf("\n✅ Logged in via OIDC (%s) as %s\n", entry.Issuer, account)
+		if entry.RefreshToken != "" {
+			fmt.Println("   Refresh token cached for automatic renewal.")
+		} else {
+			fmt.Println("   Warning: IdP did not return a refresh token (ensure offline_access is enabled).")
+		}
+		return
+	}
+
+	provider := resolveProvider(flags.provider)
 	if err := provider.Login(ctx); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-
-	// Offer to save the provider to config and restart if needed.
 	postLoginSetup(provider.Name())
+}
+
+// cmdAuthLogout revokes/removes stored CLI or OIDC credentials.
+func cmdAuthLogout(flags authFlags) {
+	cfg := loadAuthConfig()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	target := flags.provider
+	if target == "" {
+		mode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+		switch mode {
+		case "candela", "oidc":
+			target = mode
+		default:
+			if hasCLICredential(cfg.Remote) || flags.remote != "" {
+				target = "candela"
+			} else if cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != "" {
+				target = "oidc"
+			} else {
+				target = "candela"
+			}
+		}
+	}
+
+	switch target {
+	case "candela":
+		remote := cfg.Remote
+		if flags.remote != "" {
+			remote = flags.remote
+		}
+		if err := logoutCandelaCLI(ctx, remote, nil, ""); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Logged out of Candela (%s)\n", normalizeRemoteURL(remote))
+	case "oidc":
+		oidcCfg := mergeOIDCFlags(cfg, flags)
+		if err := cloudauth.OIDCLogout(oidcCfg); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Removed cached OIDC session (%s)\n", strings.TrimRight(oidcCfg.Issuer, "/"))
+	default:
+		_, _ = fmt.Fprintf(os.Stderr, "error: logout supports --provider candela or oidc (got %q)\n", target)
+		os.Exit(1)
+	}
 }
 
 // postLoginSetup persists the provider to config and restarts the proxy if running.
@@ -199,7 +386,6 @@ func postLoginSetup(providerName string) {
 		fmt.Printf("\n📝 Added provider to %s\n", path)
 	}
 
-	// Check if the proxy is running and offer to restart.
 	if isProxyRunning() {
 		if changed {
 			fmt.Print("\n🔄 Candela proxy is running. Restart to apply new config? [Y/n] ")
@@ -214,7 +400,6 @@ func postLoginSetup(providerName string) {
 	}
 }
 
-// isProxyRunning checks if the candela background proxy is alive via PID file.
 func isProxyRunning() bool {
 	pidPath := pidFilePath()
 	if pidPath == "" {
@@ -231,7 +416,6 @@ func isProxyRunning() bool {
 	return processRunning(pid)
 }
 
-// restartProxy stops the running proxy and starts it again.
 func restartProxy() {
 	fmt.Println("Stopping proxy...")
 	cmdStop()
@@ -239,10 +423,68 @@ func restartProxy() {
 	cmdStart()
 }
 
-// cmdAuthStatus displays credential status. If providerName is empty,
-// shows status for all registered providers.
-func cmdAuthStatus(providerName string) {
+// cmdAuthStatus displays credential status for Candela CLI tokens, OIDC, and cloud providers.
+func cmdAuthStatus(flags authFlags) {
 	ctx := context.Background()
+	cfg := loadAuthConfig()
+	providerName := flags.provider
+
+	if providerName == "" || providerName == "candela" {
+		creds, err := loadAllCLICredentials("")
+		if err != nil {
+			fmt.Printf("● candela: error: %v\n", err)
+		} else if len(creds) == 0 {
+			if providerName == "candela" {
+				fmt.Println("● candela: ❌ not configured")
+				fmt.Println("  Run: candela auth login --provider candela")
+			}
+		} else {
+			for _, cred := range creds {
+				if flags.remote != "" && normalizeRemoteURL(flags.remote) != cred.Remote {
+					continue
+				}
+				expiresIn := time.Until(cred.ExpiresAt)
+				if !cred.ExpiresAt.IsZero() && expiresIn <= 0 {
+					fmt.Printf("● candela (%s): ❌ expired (%s)\n", cred.Remote, cred.Email)
+					fmt.Println("  Run: candela auth login --provider candela")
+				} else {
+					expiryStr := ""
+					if !cred.ExpiresAt.IsZero() {
+						expiryStr = fmt.Sprintf(" (expires in %s)", cloudauth.FormatDuration(expiresIn))
+					}
+					fmt.Printf("● candela (%s): ✅ %s [%s]%s\n", cred.Remote, cred.Email, cred.TokenPrefix, expiryStr)
+				}
+			}
+		}
+		if providerName == "candela" {
+			return
+		}
+	}
+
+	oidcCfg := mergeOIDCFlags(cfg, flags)
+	if providerName == "oidc" || (providerName == "" && oidcCfg.Issuer != "" && oidcCfg.ClientID != "") {
+		status, err := cloudauth.OIDCStatus(oidcCfg)
+		if err != nil {
+			fmt.Printf("● oidc: error: %v\n", err)
+		} else if !status.Valid {
+			fmt.Println("● oidc: ❌ not configured")
+			fmt.Println("  Run: candela auth login --provider oidc")
+		} else {
+			expiryStr := ""
+			if status.ExpiresIn > 0 {
+				expiryStr = fmt.Sprintf(" (expires in %s)", cloudauth.FormatDuration(status.ExpiresIn))
+			}
+			account := status.Account
+			if account == "" {
+				account = oidcCfg.ClientID
+			}
+			fmt.Printf("● oidc: ✅ %s%s\n", account, expiryStr)
+			fmt.Printf("  path: %s\n", status.FilePath)
+		}
+		if providerName == "oidc" {
+			return
+		}
+	}
 
 	var providers []cloudauth.Provider
 	if providerName != "" {
@@ -277,12 +519,42 @@ func cmdAuthStatus(providerName string) {
 	}
 }
 
-// cmdAuthToken refreshes and prints a fresh access token (for piping).
-func cmdAuthToken(providerName string) {
-	provider := resolveProvider(providerName)
+// cmdAuthToken refreshes and prints a fresh bearer token (for piping).
+func cmdAuthToken(flags authFlags) {
+	cfg := loadAuthConfig()
+	target := flags.provider
+	if target == "" {
+		target = inferDefaultLoginMode(cfg, flags)
+	}
+
+	switch target {
+	case "candela":
+		remote := cfg.Remote
+		if flags.remote != "" {
+			remote = flags.remote
+		}
+		tok, err := newCLITokenSource(remote, "").Token()
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(tok.AccessToken)
+		return
+
+	case "oidc":
+		oidcCfg := mergeOIDCFlags(cfg, flags)
+		tok, err := cloudauth.NewOIDCTokenSource(oidcCfg).Token()
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(tok.AccessToken)
+		return
+	}
+
+	provider := resolveProvider(flags.provider)
 
 	if provider.Name() == "aws" {
-		// AWS doesn't use Bearer tokens — show session info instead.
 		ctx := context.Background()
 		status, err := provider.Status(ctx)
 		if err != nil || !status.Valid {
@@ -297,7 +569,6 @@ func cmdAuthToken(providerName string) {
 		return
 	}
 
-	// GCP: refresh and print access token (for piping to curl, etc.)
 	path, err := cloudauth.ADCPath()
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -316,6 +587,5 @@ func cmdAuthToken(providerName string) {
 		os.Exit(1)
 	}
 
-	// Print just the token (suitable for piping to curl, etc.).
 	fmt.Print(token.AccessToken)
 }

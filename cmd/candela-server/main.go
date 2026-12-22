@@ -149,6 +149,7 @@ type Config struct {
 		DefaultUserDailyBudgetUSD        float64              `yaml:"default_user_daily_budget_usd"`        // Default daily budget for auto-provisioned human users
 		AdminRoleClaim                   string               `yaml:"admin_role_claim"`                     // JWT/ID-token claim carrying admin role
 		AdminRoleValue                   string               `yaml:"admin_role_value"`                     // Claim value granting admin role
+		CLITokenTTLDays                  int                  `yaml:"cli_token_ttl_days"`                   // Default TTL for BFF-minted CLI tokens (default: 30, max: 90)
 	} `yaml:"auth"`
 	Firestore struct {
 		Enabled    bool   `yaml:"enabled"`
@@ -868,6 +869,16 @@ func main() {
 					} else if n > 0 {
 						slog.Debug("postgres: cleaned expired rate limits", "deleted", n)
 					}
+					if n, err := pgStore.DeleteExpiredCLITokens(runCtx); err != nil {
+						slog.Warn("postgres: expired cli token cleanup failed", "error", err)
+					} else if n > 0 {
+						slog.Debug("postgres: cleaned expired cli tokens", "deleted", n)
+					}
+					if n, err := pgStore.DeleteExpiredCLIAuthCodes(runCtx); err != nil {
+						slog.Warn("postgres: expired cli auth code cleanup failed", "error", err)
+					} else if n > 0 {
+						slog.Debug("postgres: cleaned expired cli auth codes", "deleted", n)
+					}
 					runCancel()
 				}
 			}
@@ -1468,8 +1479,10 @@ func main() {
 	}
 
 	var sessionStore storage.SessionStore
+	var cliTokenStore storage.CLITokenStore
 	if pgStore != nil {
 		sessionStore = pgStore
+		cliTokenStore = pgStore
 	}
 	if cfg.Auth.BFF.Enabled {
 		if len(cfg.Auth.BFF.AllowedOrigins) == 0 && len(cfg.CORS.AllowedOrigins) > 0 {
@@ -1481,6 +1494,14 @@ func main() {
 			os.Exit(1)
 		}
 		bffHandler.RegisterRoutes(mux)
+		if cliTokenStore != nil {
+			cliTokenTTL := time.Duration(cfg.Auth.CLITokenTTLDays) * 24 * time.Hour
+			bffHandler.SetCLITokenStore(cliTokenStore, cliTokenTTL)
+			bffHandler.RegisterCLITokenRoutes(mux)
+			slog.Info("🔐 BFF CLI token routes registered",
+				"paths", []string{"/auth/cli-login", "/auth/cli-token", "/api/v1/cli-tokens"},
+				"default_ttl_days", cfg.Auth.CLITokenTTLDays)
+		}
 		slog.Info("🔐 OIDC BFF auth routes registered",
 			"issuer", cfg.Auth.BFF.Issuer,
 			"cookie_name", bffHandler.CookieName(),
@@ -1516,6 +1537,7 @@ func main() {
 			UserStore:      userStore,
 			SAAllowlist:    saAllowlist,
 			SessionStore:   sessionStore,
+			CLITokenStore:  cliTokenStore,
 			CookieName:     cfg.Auth.BFF.CookieName,
 			AllowedOrigins: allowedOrigins,
 			Provision:      provisionCfg,
@@ -2171,6 +2193,19 @@ func parseConfig(data []byte) (*Config, error) {
 	}
 	if env := os.Getenv("CANDELA_ADMIN_ROLE_VALUE"); env != "" {
 		cfg.Auth.AdminRoleValue = env
+	}
+	if env := os.Getenv("CANDELA_CLI_TOKEN_TTL_DAYS"); env != "" {
+		if val, err := strconv.Atoi(env); err == nil && val > 0 {
+			if val > 90 {
+				val = 90
+			}
+			cfg.Auth.CLITokenTTLDays = val
+		}
+	}
+	if cfg.Auth.CLITokenTTLDays <= 0 {
+		cfg.Auth.CLITokenTTLDays = 30
+	} else if cfg.Auth.CLITokenTTLDays > 90 {
+		cfg.Auth.CLITokenTTLDays = 90
 	}
 	cfg.Auth.BFF.ApplyEnvOverrides()
 	applyResolverEnvOverrides(&cfg)

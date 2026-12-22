@@ -149,6 +149,52 @@ For now, configure `claim_mapping.tenants` to extract tenant IDs from your OIDC
 tokens. The tenant IDs are populated on `Identity.TenantIDs` and available for
 application-level validation.
 
+## CLI Authentication
+
+Candela's local CLI proxy (`candela`) supports two IdP-native authentication flows alongside legacy GCP/IAP credentials:
+
+### 1. BFF-Minted Revocable CLI Tokens (Recommended for BFF deployments)
+
+When the server enables BFF OIDC authentication with PostgreSQL (`CANDELA_BFF_ENABLED=true`), developers need **zero OIDC client configuration** on their laptops:
+
+```yaml
+# ~/.config/candela/config.yaml
+remote: https://candela.example.com
+```
+
+```bash
+candela auth login                 # opens <remote>/auth/cli-login (completes SSO if needed)
+candela auth status                # shows stored token prefix and expiry
+candela auth token                 # prints bearer token for piping
+candela auth logout                # revokes token server-side and deletes local entry
+```
+
+Tokens use the `cnd_cli_` prefix, are stored SHA-256 hashed in PostgreSQL (`cli_tokens`), default to a 30-day TTL (`CANDELA_CLI_TOKEN_TTL_DAYS`, clamped `1..90`), bypass resolver caches for **instant revocation** (`DELETE /api/v1/cli-tokens/{id}` or user deactivation), and are also manageable via `GET/POST /api/v1/cli-tokens`.
+
+### 2. Generic OIDC PKCE (`--provider oidc`)
+
+For headless/non-BFF deployments or environments requiring short-lived IdP JWTs directly:
+
+```yaml
+# ~/.config/candela/config.yaml
+remote: https://candela.example.com
+auth_mode: oidc                    # optional: auto-selected when oidc.* is set and no CLI token exists
+oidc:
+  issuer: https://your-idp.example.com
+  client_id: candela-cli           # public RFC 8252 native client with PKCE + refresh token grant
+  token_type: auto                 # auto (default), id_token, or access_token
+  scopes: [openid, email, profile, offline_access]
+```
+
+```bash
+candela auth login --provider oidc
+candela auth status --provider oidc
+candela auth token --provider oidc
+candela auth logout --provider oidc
+```
+
+With `token_type: auto`, Candela sends the `access_token` when it is a JWT carrying a non-empty `email` claim, and automatically falls back to `id_token` otherwise (for IdPs like Zitadel where `email` is omitted from access tokens by default). Tokens refresh automatically via `refresh_token` before expiry.
+
 ## Backward Compatibility
 
 If `auth.resolvers` is not set in your config, Candela uses the legacy

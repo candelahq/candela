@@ -88,8 +88,8 @@ func cmdDoctorExpanded() {
 	}
 	checkConfig(report, configPath, cfg, cfgErr)
 
-	// 3. Cloud Auth
-	checkAuth(report)
+	// 3. Auth (Candela CLI token, OIDC, and cloud providers)
+	checkAuth(report, cfg)
 
 	// 4. Proxy status — use doctor args for port resolution.
 	port := resolvePort(args)
@@ -216,9 +216,48 @@ func checkConfig(r *DoctorReport, configPath string, cfg *Config, cfgErr error) 
 	}
 }
 
-func checkAuth(r *DoctorReport) {
+func checkAuth(r *DoctorReport, cfg *Config) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+
+	if cfg != nil && normalizeRemoteURL(cfg.Remote) != "" {
+		if cred, err := loadCLICredential(cfg.Remote, ""); err == nil && cred != nil && cred.Token != "" {
+			expiresIn := time.Until(cred.ExpiresAt)
+			if !cred.ExpiresAt.IsZero() && expiresIn <= 0 {
+				r.add("Auth: candela", "warn", "CLI token expired ("+cred.Email+")",
+					"Run: candela auth login --provider candela")
+			} else {
+				msg := cred.Email
+				if !cred.ExpiresAt.IsZero() {
+					msg += fmt.Sprintf(" (expires in %s)", cloudauth.FormatDuration(expiresIn))
+				}
+				r.add("Auth: candela", "pass", msg, "token: "+cred.TokenPrefix)
+			}
+		} else if strings.EqualFold(strings.TrimSpace(cfg.AuthMode), "candela") {
+			r.add("Auth: candela", "warn", "not configured",
+				"Run: candela auth login --provider candela")
+		}
+	}
+
+	if cfg != nil && cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != "" {
+		status, err := cloudauth.OIDCStatus(cfg.OIDC)
+		if err != nil {
+			r.add("Auth: oidc", "fail", "error checking OIDC session",
+				"Run: candela auth login --provider oidc")
+		} else if !status.Valid {
+			r.add("Auth: oidc", "warn", "not configured",
+				"Run: candela auth login --provider oidc")
+		} else {
+			msg := status.Account
+			if msg == "" {
+				msg = cfg.OIDC.ClientID
+			}
+			if status.ExpiresIn > 0 {
+				msg += fmt.Sprintf(" (expires in %s)", cloudauth.FormatDuration(status.ExpiresIn))
+			}
+			r.add("Auth: oidc", "pass", msg, "")
+		}
+	}
 
 	providers := cloudauth.All()
 	if len(providers) == 0 {

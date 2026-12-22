@@ -278,6 +278,8 @@ type BFFHandler struct {
 	tokenClient  *http.Client
 	sessions     storage.SessionStore
 	users        storage.UserStore
+	cliTokens    storage.CLITokenStore
+	cliTokenTTL  time.Duration
 	txSigningKey []byte
 	txCookieName string
 	allowedOrgs  map[string]bool

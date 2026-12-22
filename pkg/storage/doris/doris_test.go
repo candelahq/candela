@@ -179,7 +179,7 @@ func TestWriter_StreamLoadRedirectWithAuthPattern(t *testing.T) {
 	if !strings.HasPrefix(gotAuth, "Basic ") {
 		t.Fatalf("BE did not receive Basic Auth on allowed redirect, got %q", gotAuth)
 	}
-	if beHeaders.Get("format") != "json" || beHeaders.Get("read_json_by_line") != "true" || beHeaders.Get("group_commit") != "async_mode" {
+	if beHeaders.Get("format") != "json" || beHeaders.Get("read_json_by_line") != "true" || beHeaders.Get("group_commit") != "sync_mode" {
 		t.Errorf("unexpected stream load headers: %v", beHeaders)
 	}
 	gotBody, _ := beBody.Load().(string)
@@ -758,5 +758,35 @@ func TestReader_QueriesInlineIntegerLimitWithoutPlaceholders(t *testing.T) {
 	}
 	if checked != len(expectedLimits) {
 		t.Fatalf("checked %d LIMIT queries, want %d", checked, len(expectedLimits))
+	}
+}
+
+func TestWriter_ExplicitGroupCommitOverride(t *testing.T) {
+	var gotGroupCommit atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotGroupCommit.Store(r.Header.Get("group_commit"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK"}`))
+	}))
+	defer srv.Close()
+
+	w, err := NewWriter(WriterConfig{
+		FEURL:         srv.URL,
+		FlushInterval: time.Hour,
+		FlushRows:     1,
+		GroupCommit:   "off_mode",
+	})
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if err := w.IngestSpans(context.Background(), []storage.Span{
+		{SpanID: "s1", TraceID: "t1", Name: "chat", StartTime: time.Now().UTC(), EndTime: time.Now().UTC()},
+	}); err != nil {
+		t.Fatalf("IngestSpans: %v", err)
+	}
+	if gc, _ := gotGroupCommit.Load().(string); gc != "off_mode" {
+		t.Fatalf("group_commit header = %q, want off_mode", gc)
 	}
 }

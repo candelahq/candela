@@ -686,6 +686,17 @@ func TestParseConfig_BFFEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestParseConfig_DorisGroupCommitEnvOverride(t *testing.T) {
+	t.Setenv("CANDELA_DORIS_GROUP_COMMIT", "off_mode")
+	cfg, err := parseConfig(nil)
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if cfg.Storage.Doris.GroupCommit != "off_mode" {
+		t.Errorf("Storage.Doris.GroupCommit = %q, want off_mode", cfg.Storage.Doris.GroupCommit)
+	}
+}
+
 func TestAdminMuxAndCORSCredentials(t *testing.T) {
 	promStub := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

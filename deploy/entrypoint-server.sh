@@ -39,6 +39,7 @@ storage:
     table: "${CANDELA_DORIS_TABLE:-llm_spans}"
     username: "${CANDELA_DORIS_USERNAME:-}"
     allowed_be_host_pattern: "${CANDELA_DORIS_ALLOWED_BE_HOST_PATTERN:-}"
+    group_commit: "${CANDELA_DORIS_GROUP_COMMIT:-sync_mode}"
     hot_window_days: ${CANDELA_DORIS_HOT_WINDOW_DAYS:-7}
 
 proxy:

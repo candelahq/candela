@@ -762,6 +762,52 @@ type SessionStore interface {
 	DeleteExpiredSessions(ctx context.Context) (int64, error)
 }
 
+// --- User-Scoped Revocable CLI Tokens ---
+
+// CLIToken represents a revocable user-scoped bearer token minted via the BFF
+// browser-to-CLI login flow or the self-service /api/v1/cli-tokens endpoint.
+// Only the SHA-256 hash of the raw token is persisted.
+type CLIToken struct {
+	ID          string     `json:"id"`
+	TokenHash   string     `json:"-"`
+	TokenPrefix string     `json:"token_prefix"`
+	UserID      string     `json:"user_id"`
+	Email       string     `json:"email"`
+	Name        string     `json:"name"`
+	CreatedAt   time.Time  `json:"created_at"`
+	LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+}
+
+// CLIAuthCode represents a short-lived, single-use PKCE authorization code
+// issued by GET /auth/cli-login and consumed by POST /auth/cli-token.
+type CLIAuthCode struct {
+	CodeHash      string
+	UserID        string
+	Email         string
+	Name          string
+	RedirectURI   string
+	CodeChallenge string
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
+}
+
+// CLITokenStore manages revocable user-scoped CLI tokens and short-lived PKCE
+// authorization codes used for browser-to-CLI login.
+type CLITokenStore interface {
+	CreateCLIToken(ctx context.Context, tok *CLIToken) error
+	GetCLIToken(ctx context.Context, tokenHash string) (*CLIToken, error)
+	GetCLITokenByID(ctx context.Context, id string) (*CLIToken, error)
+	ListCLITokens(ctx context.Context, userID string) ([]*CLIToken, error)
+	TouchCLITokenLastUsed(ctx context.Context, tokenHash string, at time.Time) error
+	DeleteCLIToken(ctx context.Context, id string) error
+	DeleteExpiredCLITokens(ctx context.Context) (int64, error)
+
+	CreateCLIAuthCode(ctx context.Context, code *CLIAuthCode) error
+	ConsumeCLIAuthCode(ctx context.Context, codeHash string) (*CLIAuthCode, error)
+	DeleteExpiredCLIAuthCodes(ctx context.Context) (int64, error)
+}
+
 // --- Durable Spend Outbox ---
 
 // SpendRecord represents a single failed spend deduction waiting for retry.

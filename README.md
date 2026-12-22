@@ -74,7 +74,7 @@ For deep observability into agent frameworks (**ADK**, **LangChain**, **CrewAI**
 - **🚫 Model Allowlist/Blocklist**: `policy.allowed_models` restricts which models users can access, with glob pattern support and audit logging for blocked requests.
 - **🏷️ Tag-Based Model Access Control**: Per-user `access_tags`, per-model `required_access`, and tenant isolation via `allowed_tenants` — fail-closed on errors, SAs treated as individuals.
 - **🔐 Role-Based Access Control**: Admin vs Developer roles with budget enforcement and grant-based spending with reset countdowns.
-- **🔑 Multi-Cloud Auth**: `candela auth login --provider gcp|aws` — native OAuth2 for GCP, SSO/access keys for AWS. No `gcloud` or `aws` CLI dependency.
+- **🔑 Multi-Provider & CLI Auth**: `candela auth login --provider candela|oidc|gcp|aws` — BFF-minted revocable CLI tokens, generic OIDC PKCE, native OAuth2 for GCP, and SSO/access keys for AWS. No `gcloud` or `aws` CLI dependency.
 - **🗄️ Pluggable Storage**: **DuckDB** for high-performance local/edge; **BigQuery** for serverless production scale (with `GROUPING SETS` combined queries); **SQLite** for lightweight dev.
 - **📡 SSE Streaming Support**: Captures full streaming responses without interfering with user latency.
 - **📦 Single-Binary Edge-Ready**: In-process queuing and processing for low-overhead deployments.

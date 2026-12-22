@@ -69,13 +69,15 @@ var uiFS embed.FS
 
 // Config holds the candela-local configuration.
 type Config struct {
-	Remote            string `yaml:"remote"`              // Remote Candela server URL
-	Audience          string `yaml:"audience"`            // IAP OAuth Client ID (OIDC audience)
-	IAPServiceAccount string `yaml:"iap_service_account"` // SA to impersonate for IAP ID tokens
-	Port              int    `yaml:"port"`                // Local port to listen on
-	LMStudioPort      int    `yaml:"lmstudio_port"`       // LM Studio compat listener port (default: 1234)
-	LocalUpstream     string `yaml:"local_upstream"`      // Local runtime URL (e.g. http://127.0.0.1:11434)
-	StateDBPath       string `yaml:"state_db_path"`       // Path to SQLite state DB (default: ~/.candela/state.db)
+	Remote            string               `yaml:"remote"`              // Remote Candela server URL
+	Audience          string               `yaml:"audience"`            // IAP OAuth Client ID (OIDC audience)
+	IAPServiceAccount string               `yaml:"iap_service_account"` // SA to impersonate for IAP ID tokens
+	AuthMode          string               `yaml:"auth_mode"`           // "auto" (default), "candela", "oidc", or "gcp"
+	OIDC              cloudauth.OIDCConfig `yaml:"oidc"`                // Generic OIDC PKCE login config (Option 1)
+	Port              int                  `yaml:"port"`                // Local port to listen on
+	LMStudioPort      int                  `yaml:"lmstudio_port"`       // LM Studio compat listener port (default: 1234)
+	LocalUpstream     string               `yaml:"local_upstream"`      // Local runtime URL (e.g. http://127.0.0.1:11434)
+	StateDBPath       string               `yaml:"state_db_path"`       // Path to SQLite state DB (default: ~/.candela/state.db)
 
 	// Runtime management configuration.
 	RuntimeBackend string                `yaml:"runtime_backend"` // "ollama", "vllm", "lmstudio"
@@ -841,18 +843,13 @@ func runForeground() {
 			}
 		}
 	} else {
-		if cfg.Audience == "" {
-			slog.Error("audience is required when remote is set (set in ~/.config/candela/config.yaml or --audience)")
-			os.Exit(1)
-		}
-
 		remoteURL, err := url.Parse(cfg.Remote)
 		if err != nil {
 			slog.Error("invalid remote URL", "url", cfg.Remote, "error", err)
 			os.Exit(1)
 		}
 
-		// ── Get auth token source via ADC ──
+		// ── Get auth token source (Candela CLI token, OIDC PKCE, or Google/IAP ADC) ──
 		auth, err := resolveAuthStrategy(ctx, cfg, idtoken.NewTokenSource, google.DefaultTokenSource)
 		if err != nil {
 			slog.Error("failed to resolve auth strategy", "error", err)
@@ -860,6 +857,7 @@ func runForeground() {
 		}
 		tokenSource := auth.tokenSource
 		userTokenSource := auth.userTokenSource
+		useIAPProxyAuth := auth.strategy == strategyDirectIDToken || auth.strategy == strategyIAPImpersonation
 
 		// ── Build reverse proxy ──
 		remoteProxy = &httputil.ReverseProxy{
@@ -869,15 +867,19 @@ func runForeground() {
 				r.Out.URL.Host = remoteURL.Host
 				r.Out.Host = remoteURL.Host
 
-				// Inject auth tokens for IAP + backend server.
+				// Inject auth tokens for IAP (when applicable) + backend server.
 				token, err := tokenSource.Token()
 				if err != nil {
 					slog.Error("failed to get auth token", "error", err)
 					return
 				}
 
-				// Proxy-Authorization: consumed by IAP at the load balancer.
-				r.Out.Header.Set("Proxy-Authorization", "Bearer "+token.AccessToken)
+				if useIAPProxyAuth {
+					// Proxy-Authorization: consumed by IAP at the load balancer.
+					r.Out.Header.Set("Proxy-Authorization", "Bearer "+token.AccessToken)
+				} else {
+					r.Out.Header.Del("Proxy-Authorization")
+				}
 
 				if userTokenSource != nil {
 					// Dual-token mode (IAP impersonation):
@@ -893,7 +895,7 @@ func runForeground() {
 					}
 					r.Out.Header.Set("X-Candela-Auth", "Bearer "+userToken.AccessToken)
 				} else {
-					// Single-token mode: same token for IAP and server.
+					// Single-token mode: same token for server (and IAP if enabled).
 					r.Out.Header.Set("Authorization", "Bearer "+token.AccessToken)
 					r.Out.Header.Set("X-Candela-Auth", "Bearer "+token.AccessToken)
 				}

@@ -188,6 +188,9 @@ worker:
 
 auth:
   dev_mode: false
+  # Default lifetime (days, 1..90) for revocable BFF-minted CLI tokens (cnd_cli_*).
+  # Env override: CANDELA_CLI_TOKEN_TTL_DAYS.
+  # cli_token_ttl_days: 30
 
   # Config-driven resolver chain (#764). When set, replaces the default
   # Firebase-only chain. Resolvers are tried in order — first match wins.

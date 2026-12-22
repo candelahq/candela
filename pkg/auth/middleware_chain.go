@@ -16,6 +16,7 @@ type ChainMiddlewareOptions struct {
 	UserStore      storage.UserStore
 	SAAllowlist    *ServiceAccountAllowlist
 	SessionStore   storage.SessionStore
+	CLITokenStore  storage.CLITokenStore
 	CookieName     string
 	AllowedOrigins []string
 	Provision      ProvisionConfig
@@ -52,24 +53,39 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 		case "/healthz", "/readyz", "/catalog/healthz":
 			next.ServeHTTP(w, r)
 			return
-		case "/auth/login", "/auth/callback", "/auth/logout":
+		case "/auth/login", "/auth/callback", "/auth/logout", "/auth/cli-login", "/auth/cli-token":
 			next.ServeHTTP(w, r)
 			return
 		case "/auth/me":
-			if token := extractBearerToken(r); token != "" && opts.Chain != nil {
-				if user, err := opts.Chain.Resolve(r.Context(), token); err == nil && user != nil {
-					if opts.UserStore != nil && !strings.HasSuffix(strings.ToLower(user.Email), ".gserviceaccount.com") {
-						if rec, uErr := lookupLiveUser(r.Context(), opts.UserStore, user.ID, user.Email); uErr == nil && rec != nil {
-							if rec.Status == storage.StatusInactive {
-								writeError(w, http.StatusForbidden, "user account is inactive")
+			if token := extractBearerToken(r); token != "" {
+				if strings.HasPrefix(token, CLITokenPrefix) {
+					if opts.CLITokenStore != nil {
+						user, err := resolveCLIToken(r.Context(), token, opts.CLITokenStore, opts.UserStore)
+						if err != nil {
+							var forbiddenErr *ForbiddenError
+							if errors.As(err, &forbiddenErr) {
+								writeError(w, http.StatusForbidden, forbiddenErr.Error())
 								return
 							}
-							if rec.Role != "" {
-								user = withUserRoleClaim(user, rec.Role)
-							}
+						} else if user != nil {
+							r = r.WithContext(NewContext(r.Context(), user))
 						}
 					}
-					r = r.WithContext(NewContext(r.Context(), user))
+				} else if opts.Chain != nil {
+					if user, err := opts.Chain.Resolve(r.Context(), token); err == nil && user != nil {
+						if opts.UserStore != nil && !strings.HasSuffix(strings.ToLower(user.Email), ".gserviceaccount.com") {
+							if rec, uErr := lookupLiveUser(r.Context(), opts.UserStore, user.ID, user.Email); uErr == nil && rec != nil {
+								if rec.Status == storage.StatusInactive {
+									writeError(w, http.StatusForbidden, "user account is inactive")
+									return
+								}
+								if rec.Role != "" {
+									user = withUserRoleClaim(user, rec.Role)
+								}
+							}
+						}
+						r = r.WithContext(NewContext(r.Context(), user))
+					}
 				}
 			}
 			next.ServeHTTP(w, r)
@@ -78,8 +94,28 @@ func ChainAuthMiddlewareWithOptions(next http.Handler, opts ChainMiddlewareOptio
 
 		isSelfService := selfServicePaths[r.URL.Path]
 
-		// 1. Bearer token authentication (CLI, SAs, API callers).
+		// 1. Bearer token authentication (CLI tokens, OIDC JWTs, SAs, API callers).
 		if token := extractBearerToken(r); token != "" {
+			// User-scoped revocable CLI tokens bypass the resolver cache so
+			// revocation and deactivation take effect immediately.
+			if strings.HasPrefix(token, CLITokenPrefix) {
+				user, err := resolveCLIToken(r.Context(), token, opts.CLITokenStore, opts.UserStore)
+				if err != nil {
+					var forbiddenErr *ForbiddenError
+					if errors.As(err, &forbiddenErr) {
+						slog.Warn("cli token auth forbidden", "error", err, "path", r.URL.Path)
+						writeError(w, http.StatusForbidden, forbiddenErr.Error())
+						return
+					}
+					slog.Warn("cli token auth failed", "error", err, "path", r.URL.Path)
+					writeError(w, http.StatusUnauthorized, "invalid authentication token")
+					return
+				}
+				slog.Debug("authenticated", "provider", user.Provider, "uid", user.ID, "email", user.Email, "path", r.URL.Path)
+				next.ServeHTTP(w, r.WithContext(NewContext(r.Context(), user)))
+				return
+			}
+
 			if opts.Chain == nil {
 				if opts.DevMode {
 					user := &User{ID: "dev-admin", Email: "admin@localhost", Provider: "dev"}

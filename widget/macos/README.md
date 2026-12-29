@@ -31,7 +31,10 @@ The widget calls the local proxy (`http://127.0.0.1:8181`) and never handles cre
 | Call | Used for | When |
 |---|---|---|
 | `UserService/GetMyBudget` | Spend, budget, forecast and recent days | Every minute, and when the panel opens |
-| `DashboardService/GetMyUsage` | Usage by model | Only while "Usage by model" is open |
+| `DashboardService/GetMyUsage` | Usage by model | When that section is open and the panel is showing |
+| `DashboardService/GetMyUsage` | Today's total | With `GetMyBudget`, only if the budget doesn't cover it: grants in use, no budget, or a weekly or monthly one |
+
+Recent days show what was charged to the budget. Candela doesn't include grant spend in that history.
 
 If your proxy uses another port, set it and restart the widget:
 

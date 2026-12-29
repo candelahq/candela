@@ -94,6 +94,7 @@ candela/
 │   ├── src/lib/                #   ConnectRPC transport config
 │   └── e2e/                    #   Playwright E2E tests
 │
+├── widget/macos/               # macOS menu bar widget (Swift): spend, budget, usage by model
 ├── gen/                        # Generated code (Go + TypeScript proto stubs, BQ schemas)
 ├── deploy/                     # Dockerfiles, Helm charts, docker-compose
 ├── docs/                       # In-depth documentation (architecture, security, ops)

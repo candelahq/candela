@@ -186,6 +186,8 @@ brew install candelahq/tap/candela
 brew install --cask candelahq/tap/candela-desktop
 ```
 
+Only want to see your spend in the macOS menu bar? Try the small [menu bar widget](widget/macos/README.md).
+
 > **💡 Tip**: `candela start` launches the proxy on `:8181` (proxy + UI at `/_local/`) + `:1234` (LM-compatible endpoint). Point your IDE or app at it immediately.
 
 ### Option B: Windows ZIP

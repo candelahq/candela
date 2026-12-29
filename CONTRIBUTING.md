@@ -172,6 +172,7 @@ We use [**Lefthook**](https://github.com/evilmartians/lefthook) for pre-commit h
 - ✅ `go test` — Unit tests
 - ✅ `go mod tidy` — Module tidiness check
 - ✅ Trailing whitespace and end-of-file checks
+- ✅ `editorconfig-checker` — Indentation and whitespace rules from `.editorconfig`
 - ✅ YAML and JSON validation
 - ✅ Private key detection (security)
 - ✅ Merge conflict marker detection

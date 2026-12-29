@@ -46,7 +46,7 @@ final class FakeProxy: URLProtocol {
     static func main() async throws {
         let normal: Reply = try decode("""
             {"budget":{"limitUsd":50,"spentUsd":12},"totalRemainingUsd":38,"budgetRemainingUsd":38,
-             "tokensUsedToday":"4272000","forecast":{"burnRateUsdPerHour":0.75},"periodResetsAt":"2026-12-30T00:00:00Z"}
+            "tokensUsedToday":"4272000","forecast":{"burnRateUsdPerHour":0.75},"periodResetsAt":"2026-12-30T00:00:00Z"}
             """)
         expect("spent", normal.budgetSpent, 12)
         expect("budget covers today", normal.budgetCoversToday, true)
@@ -78,7 +78,7 @@ final class FakeProxy: URLProtocol {
         expect("nothing at all", empty.balance, "No budget set")
         let weekly: Reply = try decode("""
             {"budget":{"limitUsd":200,"spentUsd":90,"periodKey":"2026-W53"},"totalRemainingUsd":110,"budgetRemainingUsd":110,
-             "forecast":{"willExceedBudget":true}}
+            "forecast":{"willExceedBudget":true}}
             """)
         expect("weekly spend is not today's", weekly.budgetCoversToday, false)
         expect("weekly balance, without the daily forecast", weekly.balance, "$110.00 left this week")

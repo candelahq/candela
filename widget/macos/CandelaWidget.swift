@@ -348,6 +348,7 @@ struct CandelaWidget: App {
     }
 }
 
+#if !TESTING
 @main struct Main {
     @MainActor static func main() async {
         // --snapshot <file.png>: render the panel once and exit, for checking changes.
@@ -371,3 +372,4 @@ struct CandelaWidget: App {
         CandelaWidget.main()
     }
 }
+#endif

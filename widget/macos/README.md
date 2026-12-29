@@ -41,6 +41,8 @@ defaults write com.candelahq.widget base http://127.0.0.1:9000
 
 ## Development
 
+Run the tests with `./test.sh`.
+
 Render the panel to an image without opening the app:
 
 ```bash

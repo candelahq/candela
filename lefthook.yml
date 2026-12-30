@@ -2,7 +2,7 @@ pre-commit:
   parallel: true
   commands:
     trailing-whitespace:
-      glob: "*.{go,rs,toml,yaml,yml,json,md,proto}"
+      glob: "*.{go,rs,swift,sh,toml,yaml,yml,json,md,proto}"
       run: "grep -n '[[:blank:]]$' {staged_files} && exit 1 || exit 0"
     check-yaml:
       glob: "*.{yaml,yml}"
@@ -19,7 +19,7 @@ pre-commit:
       glob: "*.json"
       run: "for f in {staged_files}; do python3 -m json.tool \"$f\" > /dev/null || exit 1; done"
     end-of-file-fixer:
-      glob: "*.{go,rs,toml,yaml,yml,json,md,proto}"
+      glob: "*.{go,rs,swift,sh,toml,yaml,yml,json,md,proto}"
       run: |
         fail=0
         for f in {staged_files}; do

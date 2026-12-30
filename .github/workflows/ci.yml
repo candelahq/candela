@@ -32,6 +32,7 @@ jobs:
       rust: ${{ github.event_name == 'push' || steps.filter.outputs.rust }}
       ui: ${{ github.event_name == 'push' || steps.filter.outputs.ui }}
       proxy: ${{ github.event_name == 'push' || steps.filter.outputs.proxy }}
+      widget: ${{ github.event_name == 'push' || steps.filter.outputs.widget }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +48,7 @@ jobs:
               - 'go.sum'
               - 'gen/**'
               - 'proto/**'
+              - 'widget/**'
               - '.editorconfig'
               - '.github/workflows/ci.yml'
               - 'flake.nix'
@@ -71,6 +73,9 @@ jobs:
               - 'cmd/candela-sidecar/**'
               - 'Dockerfile.sidecar'
               - 'test/e2e/**'
+              - '.github/workflows/ci.yml'
+            widget:
+              - 'widget/macos/**'
               - '.github/workflows/ci.yml'
 
   # ── build, vet, and lint ────────────────────────────────────────────────────
@@ -364,6 +369,93 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "arm64"
           go build -o candela-windows-arm64.exe ./cmd/candela
+
+  # ── macOS menu bar widget ───────────────────────────────────────────────────
+  macos-widget:
+    needs: changes
+    if: needs.changes.outputs.widget == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run widget unit tests
+        run: ./widget/macos/test.sh
+
+      - name: Build widget app bundle (host arch)
+        run: ./widget/macos/build.sh
+
+      - name: Verify x86_64 compilation
+        run: |
+          swiftc -O -parse-as-library -swift-version 5 \
+            -target x86_64-apple-macosx14.0 \
+            widget/macos/CandelaWidget.swift \
+            -o /tmp/CandelaWidget-x86_64
+          rm -f /tmp/CandelaWidget-x86_64
+
+      - name: Snapshot render smoke test
+        run: |
+          python3 - <<'PY'
+          import http.server
+          import json
+          import subprocess
+          import threading
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+              if self.path.endswith("GetMyBudget"):
+                payload = {
+                  "budget": {"limitUsd": 50, "spentUsd": 12.5, "periodKey": "2026-12-29"},
+                  "totalRemainingUsd": 37.5,
+                  "budgetRemainingUsd": 37.5,
+                  "tokensUsedToday": "12345",
+                  "forecast": {"burnRateUsdPerHour": 1.2, "projectedEodSpendUsd": 24, "avgDailySpendUsd": 18},
+                  "periodResetsAt": "2026-12-30T00:00:00Z",
+                }
+              else:
+                payload = {
+                  "totalCostUsd": 12.5,
+                  "totalInputTokens": "10000",
+                  "totalOutputTokens": "2345",
+                  "models": [{"model": "claude-sonnet-4", "callCount": "4", "inputTokens": "10000", "outputTokens": "2345", "costUsd": 12.5}],
+                }
+              body = json.dumps(payload).encode()
+              self.send_response(200)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(body)))
+              self.end_headers()
+              self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+              pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+          port = server.server_address[1]
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+          try:
+            subprocess.run(
+              [
+                "widget/macos/Candela Widget.app/Contents/MacOS/CandelaWidget",
+                "-base",
+                f"http://127.0.0.1:{port}",
+                "-modelsOpen",
+                "YES",
+                "--snapshot",
+                "/tmp/widget-snapshot.png",
+              ],
+              check=True,
+              timeout=30,
+            )
+          finally:
+            server.shutdown()
+            server.server_close()
+          PY
+          test -s /tmp/widget-snapshot.png
+          file /tmp/widget-snapshot.png | grep -q "PNG image data"
+          rm -f /tmp/widget-snapshot.png
 
   # ── UI (lint, build, unit test, E2E) ─────────────────────────────────────────
   ui:

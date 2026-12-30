@@ -53,3 +53,19 @@ Render the panel to an image without opening the app:
 ```
 
 Add `-modelsOpen YES` to open the model section, or `-base <url>` to use another server.
+
+## Releasing
+
+Run the [Widget Release workflow](../../.github/workflows/widget-release.yml) by hand first: it builds and packages the app without
+publishing. Then push a tag:
+
+```bash
+git tag widget-v1.0.0
+git push origin widget-v1.0.0
+```
+
+This creates a GitHub release with a universal app and updates the `candela-widget` Homebrew cask. Tags with a suffix, such as
+`widget-v1.0.0-rc.1`, are marked as pre-releases and leave the cask alone.
+
+Releases are ad-hoc signed for now. With an Apple Developer ID, set `SIGN_IDENTITY` for `build.sh` in the workflow, then add
+notarization after it.

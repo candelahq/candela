@@ -36,6 +36,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          # The commit may also carry a widget-v* tag; always release the tag that was pushed.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
   # GoReleaser generates a formula that fails `brew audit` (redundant version,
   # url/sha256 bare inside on_macos, define_method instead of def install).

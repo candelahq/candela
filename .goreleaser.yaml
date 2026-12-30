@@ -3,6 +3,11 @@ version: 2
 
 project_name: candela
 
+# The widget has its own releases; keep its tags out of the CLI changelog.
+git:
+  ignore_tags:
+    - "widget-v*"
+
 before:
   hooks:
     # Generate proto stubs needed by the build.

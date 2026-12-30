@@ -99,6 +99,7 @@
             git
             gh
             lefthook
+            editorconfig-checker
           ];
 
           shellHook = ''

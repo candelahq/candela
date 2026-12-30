@@ -83,17 +83,56 @@ final class FakeProxy: URLProtocol {
         expect("weekly spend is not today's", weekly.budgetCoversToday, false)
         expect("weekly balance, without the daily forecast", weekly.balance, "$110.00 left this week")
 
+        let monthly: Reply = try decode("""
+            {"budget":{"limitUsd":500,"spentUsd":350,"periodKey":"2026-12"},"totalRemainingUsd":150,"budgetRemainingUsd":150,
+            "forecast":{"willExceedBudget":true}}
+            """)
+        expect("monthly is not daily", monthly.isDaily, false)
+        expect("monthly period name", monthly.periodName, "this month")
+        expect("monthly spend is not today's", monthly.budgetCoversToday, false)
+        expect("monthly balance", monthly.balance, "$150.00 left this month")
+        expect("monthly hides daily forecast", monthly.usableForecast == nil, true)
+        expect("monthly does not trigger daily pace warning", monthly.willExceed, false)
+
+        let extraPace: Reply = try decode("""
+            {"budget":{"limitUsd":50,"spentUsd":30},"totalRemainingUsd":35,"budgetRemainingUsd":20,
+            "forecast":{"willExceedBudget":true}}
+            """)
+        expect("daily with extra and pace warning", extraPace.balance, "$35.00 left, including $15.00 extra. On pace to go over.")
+        let tinyExtra: Reply = try decode("""
+            {"budget":{"limitUsd":50,"spentUsd":30},"totalRemainingUsd":20.005,"budgetRemainingUsd":20,
+            "forecast":{"willExceedBudget":true}}
+            """)
+        expect("tiny extra within rounding threshold is omitted", tinyExtra.balance, "$20.00 left. On pace to go over.")
+
+        let badReset: Reply = try decode(#"{"periodResetsAt":"not-a-date"}"#)
+        expect("invalid reset time is nil", badReset.resets, nil)
+        expect("missing reset time is nil", empty.resets, nil)
+
         let usage: Usage = try decode("""
             {"models":[
-              {"model":"b","callCount":"1","inputTokens":"10","costUsd":1},
-              {"model":"a","provider":"x","callCount":"2","inputTokens":"100","outputTokens":"5","costUsd":2},
-              {"model":"b","provider":"y","callCount":"3","outputTokens":"7","costUsd":4},
-              {"model":"free","callCount":"1"}]}
+                {"model":"b","callCount":"1","inputTokens":"10","costUsd":1},
+                {"model":"a","provider":"x","callCount":"2","inputTokens":"100","outputTokens":"5","costUsd":2},
+                {"model":"b","provider":"y","callCount":"3","outputTokens":"7","costUsd":4},
+                {"model":"free","callCount":"1"}]}
             """)
         expect("merged across providers, by cost", usage.rows.map(\.name), ["b", "a", "free"])
         expect("merged cost", usage.rows[0].cost, 5)
         expect("merged calls", usage.rows[0].calls, 4)
         expect("merged tokens", usage.rows[0].tokens, 17)
+        let tiedUsage: Usage = try decode("""
+            {"models":[
+                {"model":"z-few","callCount":"1","costUsd":0.004},
+                {"model":"a-many","callCount":"3","costUsd":0.004},
+                {"model":"b-many","callCount":"3","costUsd":0.004},
+                {"model":"no-cost","callCount":"2"}]}
+            """)
+        expect("ties break by calls then name", tiedUsage.rows.map(\.name), ["a-many", "b-many", "z-few", "no-cost"])
+        expect("sub-cent cost preserved", tiedUsage.rows[0].cost, 0.004)
+        let inputOnly: Usage = try decode(#"{"totalInputTokens":"123"}"#)
+        expect("input-only total tokens", inputOnly.totalTokens, 123)
+        let outputOnly: Usage = try decode(#"{"totalOutputTokens":"45"}"#)
+        expect("output-only total tokens", outputOnly.totalTokens, 45)
         let none: Usage = try decode("{}")
         expect("no usage", none.rows.count, 0)
 
@@ -114,11 +153,37 @@ final class FakeProxy: URLProtocol {
             #"{"budget":{"limitUsd":50,"spentUsd":\#(spent)},"totalRemainingUsd":\#(70 - spent),"tokensUsedToday":"7"}"#
         }
         let m = Model(base: "http://fake")
+        expect("initial title before refresh", m.title, "–")
+        expect("initial symbol before refresh", m.symbol, "flame")
 
         FakeProxy.use { method, _ in (0, 200, method == "GetMyBudget" ? budget(12) : #"{"totalCostUsd":99}"#) }
         await m.refresh()
         expect("within budget", m.spentToday, 12)
+        expect("within budget symbol", m.symbol, "flame")
         expect("no extra query within budget", FakeProxy.counts["GetMyUsage"] ?? 0, 0)
+
+        FakeProxy.use { _, _ in
+            (0, 200, #"{"budget":{"limitUsd":50,"spentUsd":40},"totalRemainingUsd":10,"forecast":{"willExceedBudget":true}}"#)
+        }
+        await m.refresh()
+        expect("pace warning sets triangle symbol", m.symbol, "exclamationmark.triangle")
+
+        FakeProxy.use { _, _ in (0, 200, #"{"budget":{"limitUsd":50,"spentUsd":50}}"#) }
+        await m.refresh()
+        expect("over budget sets triangle symbol", m.symbol, "exclamationmark.triangle")
+
+        FakeProxy.use { _, _ in (0, 401, "") }
+        await m.refresh()
+        expect("401 auth message", m.error, "Not signed in (run candela auth login)")
+        expect("error sets triangle symbol", m.symbol, "exclamationmark.triangle")
+
+        FakeProxy.use { _, _ in (0, 200, "not json") }
+        await m.refresh()
+        expect("invalid json error message", m.error, "Unexpected response from Candela")
+
+        let badURL = Model(base: "http://bad host")
+        await badURL.refresh()
+        expect("invalid base url error message", badURL.error, "Invalid Candela address")
 
         FakeProxy.use { method, _ in
             (0, 200, method == "GetMyBudget" ? budget(50) : #"{"totalCostUsd":62.5,"totalInputTokens":"10","totalOutputTokens":"5"}"#)

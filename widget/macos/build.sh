@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds "Candela Widget.app" next to this script.
-#   VERSION  version shown in the app's Info.plist (default: 0.0.0)
-#   ARCHS    space-separated architectures (default: this Mac's)
+#   VERSION        version shown in the app's Info.plist (default: 0.0.0)
+#   ARCHS          space-separated architectures (default: this Mac's)
+#   SIGN_IDENTITY  codesign identity (default: ad-hoc)
 set -eu
 cd "$(dirname "$0")"
 version=${VERSION:-0.0.0}
@@ -28,4 +29,9 @@ cat > "$app/Info.plist" <<PLIST
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
-codesign --force --sign - "Candela Widget.app"
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  # Notarization needs the hardened runtime and a timestamp.
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "Candela Widget.app"
+else
+  codesign --force --sign - "Candela Widget.app"
+fi

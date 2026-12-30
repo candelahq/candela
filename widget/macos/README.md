@@ -66,3 +66,6 @@ git push origin widget-v1.0.0
 
 This creates a GitHub release with a universal app and updates the `candela-widget` Homebrew cask. Tags with a suffix, such as
 `widget-v1.0.0-rc.1`, are marked as pre-releases and leave the cask alone.
+
+Releases are ad-hoc signed for now. With an Apple Developer ID, set `SIGN_IDENTITY` for `build.sh` in the workflow, then add
+notarization after it.

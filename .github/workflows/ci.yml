@@ -77,6 +77,7 @@ jobs:
             widget:
               - 'widget/macos/**'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/widget-release.yml'
 
   # ── build, vet, and lint ────────────────────────────────────────────────────
   build-and-lint:
@@ -384,16 +385,12 @@ jobs:
       - name: Run widget unit tests
         run: ./widget/macos/test.sh
 
-      - name: Build widget app bundle (host arch)
-        run: ./widget/macos/build.sh
-
-      - name: Verify x86_64 compilation
+      - name: Build universal widget app bundle
+        env:
+          ARCHS: arm64 x86_64
         run: |
-          swiftc -O -parse-as-library -swift-version 5 \
-            -target x86_64-apple-macosx14.0 \
-            widget/macos/CandelaWidget.swift \
-            -o /tmp/CandelaWidget-x86_64
-          rm -f /tmp/CandelaWidget-x86_64
+          ./widget/macos/build.sh
+          lipo "widget/macos/Candela Widget.app/Contents/MacOS/CandelaWidget" -verify_arch arm64 x86_64
 
       - name: Snapshot render smoke test
         run: |

@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# Finish one run for a tag, cask included, before starting another for the same tag.
+concurrency:
+  group: widget-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: macos-latest
@@ -82,7 +87,8 @@ jobs:
 
   release:
     needs: build
-    if: github.ref_type == 'tag'
+    # A manual run can target a tag too, so check the event as well.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -130,6 +136,12 @@ jobs:
           SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
           mkdir -p tap/Casks
+          current=$(sed -n 's/^  version "\(.*\)"/\1/p' tap/Casks/candela-widget.rb 2>/dev/null || true)
+          newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -1)
+          if [ "$newest" != "$VERSION" ]; then
+            echo "The cask is already at $current, leaving it alone."
+            exit 0
+          fi
           sed -e '/^# /d' \
             -e "s/^  version \".*\"/  version \"$VERSION\"/" \
             -e "s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" \
